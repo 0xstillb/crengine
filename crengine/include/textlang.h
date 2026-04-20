@@ -236,6 +236,13 @@ public:
 typedef lChar32 (*lb_char_sub_func_t)(struct LineBreakContext *lbpCtx, const lChar32 * text, int pos, int next_usable);
 #endif
 
+// Thai fork: dictionary-based word-break post-pass. For languages (Thai)
+// whose script has no inter-word spaces and which UAX#14 defers to an
+// external resolver. See crengine/src/thaibreak.cpp.
+// Called by lvtextfm after the libunibreak per-char loop for a text span
+// whose TextLangCfg exposes this hook via getDictWordBreakFunc().
+typedef void (*dict_word_break_func_t)(const lChar32 * text, int len, lUInt16 * flags);
+
 class TextLangCfg
 {
     friend class TextLangMan;
@@ -263,7 +270,14 @@ class TextLangCfg
     bool _is_ja;
     bool _is_zh_TC;
     bool _is_zh_SC;
+    bool _is_th; // Thai fork: true for "th" / "tha" lang tags
     const cjk_width_adjustment_table_t * _cjk_width_adjustment_table;
+
+    // Thai fork: optional dictionary-based word-break post-pass.
+    // Set by the ctor for Thai (points to thai_dict_break in thaibreak.cpp);
+    // NULL for every other language. Consulted by lvtextfm after the
+    // libunibreak per-char loop.
+    dict_word_break_func_t _dict_word_break_func;
 
     void resetCounters();
 
@@ -312,6 +326,11 @@ public:
     bool isJapanese() const { return _is_ja; }
     bool isSimplifiedChinese() const { return _is_zh_SC; }
     bool isTraditionalChinese() const { return _is_zh_TC; }
+    bool isThai() const { return _is_th; } // Thai fork
+
+    // Thai fork: dictionary-based word-break hook accessor.
+    // Returns NULL for languages that don't need dictionary segmentation.
+    dict_word_break_func_t getDictWordBreakFunc() const { return _dict_word_break_func; }
 
     lString32 softHyphenateText( lString32 & text, bool use_default_hyph_method=false );
 

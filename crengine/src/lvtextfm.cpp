@@ -1571,6 +1571,32 @@ public:
                     m_srcs[pos] = src;
                     pos++;
                 }
+                #if (USE_LIBUNIBREAK==1)
+                // Thai fork: dictionary-based word-break post-pass.
+                // For scripts classified as UAX#14 class SA (Thai / Lao / Myanmar / Khmer),
+                // libunibreak cannot decide break opportunities and either marks every char
+                // as NOBREAK or every char as ALLOWBREAK depending on its policy. When the
+                // current TextLangCfg registers a dict_word_break_func (see textlang.cpp,
+                // currently only Thai via thaibreak.cpp), hand the span to it so it can
+                // OR LCHAR_ALLOW_WRAP_AFTER on word boundaries.
+                //
+                // Gated by a fast Unicode-range check so non-Thai pages pay only a single
+                // comparison per char (no libthai call, no allocation).
+                dict_word_break_func_t dict_brk = src->lang_cfg->getDictWordBreakFunc();
+                if ( dict_brk && len > 1 ) {
+                    int span_start = pos - len;
+                    bool has_thai_range = false;
+                    for ( int j = span_start; j < pos; j++ ) {
+                        if ( m_text[j] >= 0x0E00 && m_text[j] <= 0x0E7F ) {
+                            has_thai_range = true;
+                            break;
+                        }
+                    }
+                    if ( has_thai_range ) {
+                        dict_brk(m_text + span_start, len, m_flags + span_start);
+                    }
+                }
+                #endif
             }
             prev_src = src;
         }
