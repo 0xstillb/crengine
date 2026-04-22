@@ -285,6 +285,111 @@ static bool thai_dict_break_deepcut(const lChar32 * text, int len,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Chinese-Thai surname fix — post-processing whitelist.
+// ---------------------------------------------------------------------------
+// BEST2010 (the Deepcut training corpus) and libthai's dictionary both have
+// essentially zero coverage of `แซ่` + transliterated Chinese clan names.
+// The clan names are rare tokens that *happen to contain* common Thai
+// sub-words, so the segmenter breaks them into real-looking Thai fragments:
+//
+//   "แซ่หรวน"    -> "แซ่ห | รวน"     (wrong; "รวน" = "wobble")
+//   "แซ่เหลียง"  -> "แซ่เห | ลียง"   (wrong; "เลี้ยง" lives in the dict)
+//
+// We keep a small whitelist of common clan names and rewrite the flags in
+// any matched span: force a break after `แซ่`, clear mid-surname breaks,
+// force a break after the surname's last char. Names not in the list are
+// untouched — better to leave Deepcut's best-effort than guess blindly.
+//
+// Table is longest-first so greedy match picks "เหลียง" before "เห".
+
+struct SurnameEntry {
+    const char32_t * chars;
+    int len;
+};
+#define SN(s) { (s), (int)(sizeof(s) / sizeof(char32_t)) - 1 }
+
+static const SurnameEntry THAI_CHINESE_SURNAMES[] = {
+    // 6 chars
+    SN(U"เหลียง"),   // Liang
+    // 5 chars
+    SN(U"หว่อง"),    SN(U"เหยียน"),   SN(U"เตี่ย"),
+    SN(U"หม่อง"),    SN(U"เมิ่ง"),    SN(U"เจียม"),
+    // 4 chars
+    SN(U"หรวน"),     SN(U"โง้ว"),     SN(U"ก๊วย"),
+    SN(U"ฉั่ว"),     SN(U"ตั้ง"),     SN(U"ลิ้ม"),
+    SN(U"เตีย"),     SN(U"เจีย"),     SN(U"เจ็ง"),
+    SN(U"อึ้ง"),     SN(U"โค้ว"),     SN(U"เซียว"),
+    SN(U"จิ้ว"),     SN(U"ซิ้ม"),     SN(U"หม่า"),
+    SN(U"หลิน"),     SN(U"หลิว"),     SN(U"หวัง"),
+    SN(U"หวู่"),     SN(U"จ่าง"),     SN(U"ฉิ่น"),
+    SN(U"ฟุ้ง"),     SN(U"ว่อง"),     SN(U"ว่าน"),
+    SN(U"เฮ่า"),
+    // 3 chars
+    SN(U"เฮง"),      SN(U"แต้"),      SN(U"ม่า"),
+    SN(U"ฟู่"),      SN(U"ลี้"),      SN(U"ตัน"),
+    SN(U"หลี"),      SN(U"อาว"),      SN(U"เค็ง"),
+    SN(U"ซู่"),      SN(U"ชัย"),      SN(U"จาง"),
+    SN(U"กัว"),      SN(U"ว่าน"),     SN(U"ขง"),
+    SN(U"คัง"),      SN(U"ฮู่"),      SN(U"ซุน"),
+    SN(U"เจน"),      SN(U"หย่ง"),
+    // 2 chars
+    SN(U"ฟู"),       SN(U"ลี"),       SN(U"ลอ"),
+    SN(U"กอ"),       SN(U"ซง"),       SN(U"จู"),
+};
+static const int THAI_CHINESE_SURNAMES_N =
+    sizeof(THAI_CHINESE_SURNAMES) / sizeof(THAI_CHINESE_SURNAMES[0]);
+
+// "แซ่" prefix in UTF-32: U+0E41 (แ), U+0E0B (ซ), U+0E48 (่, mai ek)
+static const char32_t SAE_PREFIX[3] = { 0x0E41, 0x0E0B, 0x0E48 };
+
+static inline bool surname_matches(const lChar32 * text, int text_len,
+                                    int pos, const SurnameEntry & sn) {
+    if (pos < 0 || pos + sn.len > text_len) return false;
+    for (int k = 0; k < sn.len; k++) {
+        if ((char32_t)text[pos + k] != sn.chars[k]) return false;
+    }
+    return true;
+}
+
+static void postprocess_chinese_surnames(const lChar32 * text, int len,
+                                         lUInt16 * flags) {
+    int i = 0;
+    while (i <= len - 4) {  // need at least "แซ่" + 1 surname char
+        if ((char32_t)text[i]     != SAE_PREFIX[0] ||
+            (char32_t)text[i + 1] != SAE_PREFIX[1] ||
+            (char32_t)text[i + 2] != SAE_PREFIX[2]) {
+            i++;
+            continue;
+        }
+        // Matched "แซ่" at [i, i+2]. Try whitelist at i+3.
+        int surname_pos = i + 3;
+        int matched_len = 0;
+        for (int k = 0; k < THAI_CHINESE_SURNAMES_N; k++) {
+            if (surname_matches(text, len, surname_pos,
+                                THAI_CHINESE_SURNAMES[k])) {
+                matched_len = THAI_CHINESE_SURNAMES[k].len;
+                break;
+            }
+        }
+        if (matched_len == 0) {
+            // Unknown clan name — leave the segmenter's decision alone.
+            i++;
+            continue;
+        }
+        // Force break AFTER the "่" so "แซ่" and the clan name split cleanly.
+        flags[i + 2] |= LCHAR_ALLOW_WRAP_AFTER;
+        // Clear any mid-surname breaks (positions i+3 .. end-1 of surname).
+        for (int j = i + 3; j < surname_pos + matched_len - 1; j++) {
+            flags[j] &= ~LCHAR_ALLOW_WRAP_AFTER;
+        }
+        // Force break AFTER the last surname char.
+        flags[surname_pos + matched_len - 1] |= LCHAR_ALLOW_WRAP_AFTER;
+        // Skip past the surname to avoid re-matching.
+        i = surname_pos + matched_len;
+    }
+}
+
 } // anonymous namespace
 
 // ===========================================================================
@@ -312,7 +417,11 @@ extern "C" void thai_dict_break(const lChar32 * text, int len,
 
     // Try the smart segmenter first; on any failure fall through to the
     // dictionary segmenter so Thai still gets word-broken.
-    if (thai_dict_break_deepcut(text, len, flags)) return;
+    if (thai_dict_break_deepcut(text, len, flags)) {
+        // Post-process known Chinese-surname failure cases.
+        postprocess_chinese_surnames(text, len, flags);
+        return;
+    }
     thai_dict_break_libthai(text, len, flags);
 }
 
