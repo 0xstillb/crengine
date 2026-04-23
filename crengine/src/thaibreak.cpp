@@ -390,6 +390,66 @@ static void postprocess_chinese_surnames(const lChar32 * text, int len,
     }
 }
 
+// Some short, common Thai words can still be over-segmented by Deepcut in
+// narrow contexts (e.g. "รี|บ"). Keep this list intentionally tiny and only
+// glue words we have observed as false-split in reading content.
+struct GlueWordEntry {
+    const char32_t * chars;
+    int len;
+};
+#define GW(s) { (s), (int)(sizeof(s) / sizeof(char32_t)) - 1 }
+
+static const GlueWordEntry THAI_GLUED_WORDS[] = {
+    GW(U"รีบ"),
+};
+static const int THAI_GLUED_WORDS_N =
+    sizeof(THAI_GLUED_WORDS) / sizeof(THAI_GLUED_WORDS[0]);
+
+static inline bool is_thai_cp(lChar32 c) {
+    return c >= 0x0E01 && c <= 0x0E5B;
+}
+
+static inline bool glue_word_matches(const lChar32 * text, int text_len,
+                                     int pos, const GlueWordEntry & gw) {
+    if (pos < 0 || pos + gw.len > text_len) return false;
+    for (int k = 0; k < gw.len; k++) {
+        if ((char32_t)text[pos + k] != gw.chars[k]) return false;
+    }
+    return true;
+}
+
+static void postprocess_known_false_splits(const lChar32 * text, int len,
+                                           lUInt16 * flags) {
+    int i = 0;
+    while (i < len) {
+        bool matched = false;
+        for (int k = 0; k < THAI_GLUED_WORDS_N; k++) {
+            const GlueWordEntry & gw = THAI_GLUED_WORDS[k];
+            if (!glue_word_matches(text, len, i, gw))
+                continue;
+            // Avoid gluing inside a larger Thai token unless we already have
+            // a boundary signal on either side.
+            bool left_boundary = (i == 0) ||
+                !is_thai_cp(text[i - 1]) ||
+                ((flags[i - 1] & LCHAR_ALLOW_WRAP_AFTER) != 0);
+            bool right_boundary = (i + gw.len >= len) ||
+                !is_thai_cp(text[i + gw.len]) ||
+                ((flags[i + gw.len - 1] & LCHAR_ALLOW_WRAP_AFTER) != 0);
+            if (!left_boundary && !right_boundary)
+                continue;
+
+            for (int j = i; j < i + gw.len - 1; j++) {
+                flags[j] &= ~LCHAR_ALLOW_WRAP_AFTER;
+            }
+            flags[i + gw.len - 1] |= LCHAR_ALLOW_WRAP_AFTER;
+            i += gw.len;
+            matched = true;
+            break;
+        }
+        if (!matched) i++;
+    }
+}
+
 } // anonymous namespace
 
 // ===========================================================================
@@ -420,6 +480,7 @@ extern "C" void thai_dict_break(const lChar32 * text, int len,
     if (thai_dict_break_deepcut(text, len, flags)) {
         // Post-process known Chinese-surname failure cases.
         postprocess_chinese_surnames(text, len, flags);
+        postprocess_known_false_splits(text, len, flags);
         return;
     }
     thai_dict_break_libthai(text, len, flags);
