@@ -46,7 +46,11 @@
 
 #if defined(USE_ONNXRUNTIME)
 #include "deepcut_maps.h"
+#include <array>
 #include <dlfcn.h>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #define ORT_API_MANUAL_INIT
@@ -265,6 +269,25 @@ static void deepcut_build_features(const lChar32 * text, int len,
 // error, in which case the caller falls back to libthai.
 static bool thai_dict_break_deepcut(const lChar32 * text, int len,
                                     lUInt16 * flags) {
+    struct CachedBreaks {
+        std::u32string text;
+        std::vector<uint16_t> boundaries;
+    };
+    // The model's predictions depend only on the text. Keep a bounded cache
+    // across reflows, but still run the flag-sensitive postprocessing below
+    // the caller on every layout.
+    constexpr size_t max_cached_span = 1024;
+    static thread_local std::array<CachedBreaks, 2048> cache;
+    const std::u32string_view span(text, len);
+    CachedBreaks * entry = span.size() <= max_cached_span
+        ? &cache[std::hash<std::u32string_view>{}(span) % cache.size()] : nullptr;
+    if (entry && std::u32string_view(entry->text) == span) {
+        for (uint16_t i : entry->boundaries)
+            flags[i] |= LCHAR_ALLOW_WRAP_AFTER;
+        flags[len - 1] |= LCHAR_ALLOW_WRAP_AFTER;
+        return true;
+    }
+
     Ort::Session * sess = get_ort_session();
     if (!sess) return false;
 
@@ -296,10 +319,16 @@ static bool thai_dict_break_deepcut(const lChar32 * text, int len,
         const float * sig = outputs[0].GetTensorData<float>();
 
         // Standard Deepcut decoding: `word_end = (y>0.5)[1:] + [1]`.
+        std::vector<uint16_t> boundaries;
         for (int i = 0; i < len - 1; i++) {
-            if (sig[i + 1] > 0.5f) flags[i] |= LCHAR_ALLOW_WRAP_AFTER;
+            if (sig[i + 1] > 0.5f) {
+                flags[i] |= LCHAR_ALLOW_WRAP_AFTER;
+                if (entry) boundaries.push_back(static_cast<uint16_t>(i));
+            }
         }
         flags[len - 1] |= LCHAR_ALLOW_WRAP_AFTER;  // last char always word-end
+        if (entry)
+            *entry = {std::u32string(span), std::move(boundaries)};
         return true;
     } catch (const Ort::Exception &) {
         return false;

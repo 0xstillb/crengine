@@ -415,7 +415,9 @@ lvPoint LVDocView::rotatePoint(lvPoint & pt, bool winToDoc) {
 /// sets page margins
 void LVDocView::setPageMargins(const lvRect & rc) {
 	if (m_pageMargins.left + m_pageMargins.right != rc.left + rc.right
-            || m_pageMargins.top + m_pageMargins.bottom != rc.top + rc.bottom) {
+            || m_pageMargins.top + m_pageMargins.bottom != rc.top + rc.bottom
+            || (getVisiblePageCount() == 2
+                && (m_pageMargins.left != rc.left || m_pageMargins.right != rc.right))) {
 
         m_pageMargins = rc;
         updateLayout();
@@ -6922,6 +6924,8 @@ bool LVDocView::propApply(lString8 name, lString32 value) {
 CRPropRef LVDocView::propsApply(CRPropRef props) {
     CRLog::trace("LVDocView::propsApply( %d items )", props->getCount());
     CRPropRef unknown = LVCreatePropsContainer();
+    lvRect pageMargins;
+    bool hasPageMargins = false;
     for (int i = 0; i < props->getCount(); i++) {
         lString8 name(props->getName(i));
         lString32 value = props->getValue(i);
@@ -7030,20 +7034,22 @@ CRPropRef LVDocView::propsApply(CRPropRef props) {
         } else if (name == PROP_PAGE_MARGIN_TOP || name
                    == PROP_PAGE_MARGIN_LEFT || name == PROP_PAGE_MARGIN_RIGHT
                    || name == PROP_PAGE_MARGIN_BOTTOM) {
+            if (!hasPageMargins) {
+                pageMargins = getPageMargins();
+                hasPageMargins = true;
+            }
             int margin = props->getIntDef(name.c_str(), 8);
             int maxmargin = (name == PROP_PAGE_MARGIN_LEFT || name == PROP_PAGE_MARGIN_RIGHT) ? m_dx / 3 : m_dy / 3;
             if (margin > maxmargin)
                 margin = maxmargin;
-            lvRect rc = getPageMargins();
             if (name == PROP_PAGE_MARGIN_TOP)
-                rc.top = margin;
+                pageMargins.top = margin;
             else if (name == PROP_PAGE_MARGIN_BOTTOM)
-                rc.bottom = margin;
+                pageMargins.bottom = margin;
             else if (name == PROP_PAGE_MARGIN_LEFT)
-                rc.left = margin;
+                pageMargins.left = margin;
             else if (name == PROP_PAGE_MARGIN_RIGHT)
-                rc.right = margin;
-            setPageMargins(rc);
+                pageMargins.right = margin;
         } else if (name == PROP_FONT_FACE) {
             setDefaultFontFace(UnicodeToUtf8(value));
         } else if (name == PROP_FALLBACK_FONT_FACES) {
@@ -7294,6 +7300,8 @@ CRPropRef LVDocView::propsApply(CRPropRef props) {
         // if the value is not re-set).
         m_props->setString(name.c_str(), value);
     }
+    if (hasPageMargins && pageMargins != getPageMargins())
+        setPageMargins(pageMargins);
     return unknown;
 }
 
