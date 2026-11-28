@@ -16,6 +16,8 @@
 #if !defined(__CSS_DEF_H_INCLUDED__)
 #define __CSS_DEF_H_INCLUDED__
 
+#include "crsetup.h"
+
 #include "lvtypes.h"
 #include "lvref.h"
 #include "lvstring.h"
@@ -136,15 +138,14 @@ enum css_vertical_align_t {
 };
 
 /// text-decoration property values
-enum css_text_decoration_t {
-    // TODO: support multiple flags
-    css_td_inherit = 0,
-    css_td_none = 1,
-    css_td_underline = 2,
-    css_td_overline = 3,
-    css_td_line_through = 4,
-    css_td_blink = 5
-};
+/// (bit flags, so multiple decorations may be combined)
+typedef lUInt8 css_text_decoration_t;
+static const css_text_decoration_t css_td_inherit = 0;
+static const css_text_decoration_t css_td_none = 0x01;
+static const css_text_decoration_t css_td_underline = 0x02;
+static const css_text_decoration_t css_td_overline = 0x04;
+static const css_text_decoration_t css_td_line_through = 0x08;
+static const css_text_decoration_t css_td_blink = 0x10;
 
 /// text-transform property values
 enum css_text_transform_t {
@@ -171,22 +172,25 @@ enum css_font_style_t {
     css_fs_oblique
 };
 
-/// font-weight property values
-enum css_font_weight_t {
-    css_fw_inherit,
-    css_fw_normal,
-    css_fw_bold,
-    css_fw_bolder,
-    css_fw_lighter,
-    css_fw_100,
-    css_fw_200,
-    css_fw_300,
-    css_fw_400,
-    css_fw_500,
-    css_fw_600,
-    css_fw_700,
-    css_fw_800,
-    css_fw_900
+/// font-weight: stored as its numeric value (1–1000) or one of the keyword sentinels below.
+static const lUInt16 css_fw_inherit  = 0;    // unset / inherit
+static const lUInt16 css_fw_normal   = 1001; // keyword "normal"  → 400 at compute
+static const lUInt16 css_fw_bold     = 1002; // keyword "bold"    → 700 at compute
+static const lUInt16 css_fw_bolder   = 1003; // keyword "bolder"  → relative
+static const lUInt16 css_fw_lighter  = 1004; // keyword "lighter" → relative
+
+/// font-width (legacy name: font-stretch): stored as the percentage in tenths of a percent
+/// (100% = 1000, 87.5% = 875), so all CSS keywords and fractional values are exact.
+/// 0 means unset / inherit. Initial value is normal = 100%.
+static const lUInt16 css_fwd_inherit = 0;
+static const lUInt16 css_fwd_normal  = 1000;
+#define CSS_FWD_MAX 65000 // clamp for stored values (6500%)
+
+/// font-optical-sizing property values
+enum css_font_optical_sizing_t {
+    css_fos_inherit,
+    css_fos_auto,   // set opsz axis from font-size in typographic points (CSS default)
+    css_fos_none    // do not adjust the opsz axis
 };
 
 /// font-family property values
@@ -253,11 +257,18 @@ enum css_value_type_t {
     css_val_em,   // relative to font size of the current element
     css_val_ex,   // 1ex =~ 0.5em in many fonts (https://developer.mozilla.org/en-US/docs/Web/CSS/length)
     css_val_ch,   // 1ch assumed to be 0.5em for widths when impractical to determine (same url)
-    css_val_rem,  // 'root em', relative to font-size of the root element (typically <html>)
+    css_val_rem,  // 'root em', relative to font-size of the document root element (typically <html>)
+    css_val_urem, // relative to the engine/user root font size (document default font)
     css_val_vw,   // 1 percent of the screen width
     css_val_vh,   // 1 percent of the screen height
     css_val_vmin, // maximum of 1 percent of the screen height or width
     css_val_vmax, // minimum of 1 percent of the screen height or width
+    css_val_q,    // quarter-millimeter, 40q = 1cm
+    css_val_rex,  // root ex, approximated like ex from the document root element font size
+    css_val_rch,  // root ch, approximated like ch from the document root element font size
+    css_val_lh,   // relative to the computed line-height of the current element
+    css_val_rlh,  // relative to the computed line-height of the root element
+    css_val_urlh, // relative to the engine/user root line-height (document default font + interline)
     css_val_percent,
     css_val_screen_px, // screen px, for already scaled values
     css_val_color
@@ -284,18 +295,6 @@ enum css_background_repeat_value_t {
     css_background_repeat_y,
     css_background_no_repeat,
     css_background_r_inherit
-};
-enum css_background_position_value_t {
-    css_background_left_top = 0,
-    css_background_left_center,
-    css_background_left_bottom,
-    css_background_right_top,
-    css_background_right_center,
-    css_background_right_bottom,
-    css_background_center_top,
-    css_background_center_center,
-    css_background_center_bottom = 8,
-    css_background_p_inherit = 9
 };
 
 enum css_border_collapse_value_t {

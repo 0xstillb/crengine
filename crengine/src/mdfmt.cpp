@@ -18,11 +18,12 @@
  *   MA 02110-1301, USA.                                                   *
  ***************************************************************************/
 
-#include "mdfmt.h"
+#include "crsetup.h"
 
 #if (USE_MD4C == 1)
 
-#include <lvtinydom.h>
+#include "lvtinydom.h"
+#include "mdfmt.h"
 
 #include <string.h>
 
@@ -80,10 +81,7 @@ bool ImportMarkdownDocument(LVStreamRef stream, const lString32& fileName, ldomD
     cre_md4c_parse_data parseData;
     parseData.htmlData = &htmlData;
     int parse_res = md_html(rawData.c_str(), rawData.length(), my_md4c_process_output, (void*)&parseData,
-                            MD_FLAG_COLLAPSEWHITESPACE | MD_FLAG_TABLES | MD_FLAG_TASKLISTS |
-                                    MD_FLAG_STRIKETHROUGH | MD_FLAG_PERMISSIVEURLAUTOLINKS |
-                                    MD_FLAG_PERMISSIVEEMAILAUTOLINKS | MD_FLAG_PERMISSIVEWWWAUTOLINKS |
-                                    MD_FLAG_LATEXMATHSPANS,
+                            MD_FLAG_COLLAPSEWHITESPACE | MD_DIALECT_GITHUB,
                             MD_HTML_FLAG_XHTML);
     rawData.clear();
     if (0 != parse_res) {

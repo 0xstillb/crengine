@@ -22,6 +22,8 @@
 #if !defined(__FB2_DEF_H_INCLUDED__) || defined(XS_IMPLEMENT_SCHEME)
 #define __FB2_DEF_H_INCLUDED__
 
+#include "crsetup.h"
+
 #include "dtddef.h"
 
 //=====================================================
@@ -272,6 +274,9 @@ XS_TAG1I( rp )
 XS_TAG1I( switch )  // <epub:switch>
 XS_TAG1I( case )    // <epub:case required-namespace="...">
 XS_TAG1I( default ) // <epub:default>
+
+// MOBI elements
+XS_TAG1I( pagebreak ) // <mbp:pagebreak/>
 
 // FB2 elements
 XS_TAG1( FictionBook )

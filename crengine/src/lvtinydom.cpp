@@ -19,7 +19,7 @@
 // Users of this library can request the old behaviour by setting
 // gDOMVersionRequested to an older version to request the old (possibly
 // buggy) behaviour.
-#define DOM_VERSION_CURRENT 20240114
+#define DOM_VERSION_CURRENT 20260812
 
 // Also defined in include/lvtinydom.h
 #define DOM_VERSION_WITH_NORMALIZED_XPOINTERS 20200223
@@ -88,14 +88,22 @@
 // EPUB <spine>, and not only those with media-type="application/xhtml+xml".
 // This means we can insert <DocFragment> in the DOM that wouldn't be here
 // before, and risk DocFragment[index] in xpointers to get the index shifted.
+//
+// 20260812: XPointers serialized by toStringV2() now always emit an
+// explicit [1] for the first sibling element of its kind. This avoids
+// costly forward sibling scans.
+// Also allows MOBI documents to inject a standalone <a> marker inside text
+// for resolving 'filepos' links (which may split a text node).
+
+#include "crsetup.h"
 
 extern const int gDOMVersionCurrent = DOM_VERSION_CURRENT;
 
 /// change in case of incompatible changes in swap/cache file format to avoid using incompatible swap file
 // increment to force complete reload/reparsing of old file
-#define CACHE_FILE_FORMAT_VERSION "3.05.77k"
+#define CACHE_FILE_FORMAT_VERSION "3.05.84k"
 /// increment following value to force re-formatting of old book after load
-#define FORMATTING_VERSION_ID 0x0034
+#define FORMATTING_VERSION_ID 0x0036
 
 #ifndef DOC_DATA_COMPRESSION_LEVEL
 /// data compression level (0=no compression, 1=fast compressions, 3=normal compression)
@@ -219,7 +227,6 @@ enum CacheFileBlockType {
 
 #include <stdlib.h>
 #include <string.h>
-#include "../include/crsetup.h"
 #include "../include/lvstring.h"
 #include "../include/lvtinydom.h"
 #include "../include/fb2def.h"
@@ -241,6 +248,11 @@ enum CacheFileBlockType {
 #include <xxhash.h>
 #include <lvtextfm.h>
 #include "../include/lvdocviewprops.h"
+#include "../include/renderutil.h"
+#if USE_UTF8PROC == 1
+#include <utf8proc.h>
+#endif
+
 
 // define to store new text nodes as persistent text, instead of mutable
 #define USE_PERSISTENT_TEXT 1
@@ -393,6 +405,9 @@ lUInt32 calcGlobalSettingsHash(int documentId, bool already_rendered)
     // if ( fontMan->getKerning() )
     //     hash += 127365;
     hash = hash * 31 + (int)fontMan->GetKerningMode();
+    // All enabled strengths preserve fractional layout; only enabling or
+    // disabling it changes measurements.
+    hash = hash * 31 + (fontMan->GetFractionalGlyphPositioning() != 0);
     hash = hash * 31 + fontMan->GetMonospaceSizeScale();
     hash = hash * 31 + (int)fontMan->GetFallbackFontSizesAdjusted();
     hash = hash * 31 + fontMan->GetFontListHash(documentId);
@@ -423,8 +438,9 @@ lUInt32 calcGlobalSettingsHash(int documentId, bool already_rendered)
         hash = hash * 31 + UserHyphDict::getHash();
     }
     /*
-    printf("  %d %d %d %d %d %d %d %d %d %d %d\n",
+    printf("  %d %d %d %d %d %d %d %d %d %d %d %d\n",
         (int)fontMan->GetKerningMode(),
+        fontMan->GetFractionalGlyphPositioning(),
         fontMan->GetMonospaceSizeScale(),
         (int)fontMan->GetFallbackFontSizesAdjusted(),
         fontMan->GetFontListHash(documentId),
@@ -1754,7 +1770,6 @@ LVStreamRef ldomBlobCache::getBlob( lString32 name )
     return LVStreamRef();
 }
 
-#if BUILD_LITE!=1
 //#define DEBUG_RENDER_RECT_ACCESS
 #ifdef DEBUG_RENDER_RECT_ACCESS
   static signed char render_rect_flags[200000]={0};
@@ -2170,6 +2185,33 @@ int RenderRectAccessor::getLangNodeIndex()
     }
     return _lang_node_idx;
 }
+
+int RenderRectAccessor::getPercentHeightBase()
+{
+    if ( _dirty ) {
+        _dirty = false;
+        _node->getRenderData(*this);
+#ifdef DEBUG_RENDER_RECT_ACCESS
+        rr_lock( _node );
+#endif
+    }
+    return _percent_height_base;
+}
+
+void RenderRectAccessor::setPercentHeightBase( int height )
+{
+    if ( _dirty ) {
+        _dirty = false;
+        _node->getRenderData(*this);
+#ifdef DEBUG_RENDER_RECT_ACCESS
+        rr_lock( _node );
+#endif
+    }
+    if ( _percent_height_base != height ) {
+        _percent_height_base = height;
+        _modified = true;
+    }
+}
 void RenderRectAccessor::setLangNodeIndex( int idx )
 {
     if ( _dirty ) {
@@ -2282,7 +2324,7 @@ void RenderRectAccessor::getInvolvedFloatIds( int & float_count, lUInt32 * float
     if (float_count > 3) float_ids[3] = _extra4;
     if (float_count > 4) float_ids[4] = _extra5;
 }
-void RenderRectAccessor::setInvolvedFloatIds( int float_count, lUInt32 * float_ids )
+void RenderRectAccessor::setInvolvedFloatIds( int float_count, const lUInt32 * float_ids )
 {
     if ( _dirty ) {
         _dirty = false;
@@ -2299,8 +2341,6 @@ void RenderRectAccessor::setInvolvedFloatIds( int float_count, lUInt32 * float_i
     if (float_count > 4) _extra5 = float_ids[4];
     _modified = true;
 }
-
-#endif
 
 
 class ldomPersistentText;
@@ -3804,6 +3844,8 @@ lxmlDocBase::lxmlDocBase( int /*dataBufSize*/ )
 {
     // create and add one data buffer
     _ua_stylesheet.setDocument( this );
+    // Style tweaks may contain @font-face rule, be sure we notice any change
+    _ua_stylesheet.enableFontFaceDeclTracking();
     _stylesheet.setDocument( this );
 }
 
@@ -3933,6 +3975,7 @@ ldomDocument::ldomDocument()
 , _doc_pages(NULL)
 #endif
 , lists(100)
+, _parsingDocFragmentIdx(-1)
 {
     _docIndex = ldomNode::registerDocument(this);
     ldomNode* node = allocTinyElement(NULL, 0, 0);
@@ -3985,6 +4028,7 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 #endif
 , _container(doc._container)
 , lists(100)
+, _parsingDocFragmentIdx(-1)
 {
     _docIndex = ldomNode::registerDocument(this);
 }
@@ -4188,19 +4232,15 @@ static void writeSVGNode( LVStream * stream, ldomNode * node, bool forward_node_
                 lString8 s;
                 if ( style->font_weight != css_fw_normal ) {
                     switch ( style->font_weight ) {
-                        case css_fw_bold:      s << "bold";    break;
-                        case css_fw_bolder:    s << "bolder";  break;
-                        case css_fw_lighter:   s << "lighter"; break;
-                        case css_fw_100:       s << "100";     break;
-                        case css_fw_200:       s << "200";     break;
-                        case css_fw_300:       s << "300";     break;
-                        case css_fw_400:       s << "400";     break;
-                        case css_fw_500:       s << "500";     break;
-                        case css_fw_600:       s << "600";     break;
-                        case css_fw_700:       s << "700";     break;
-                        case css_fw_800:       s << "800";     break;
-                        case css_fw_900:       s << "900";     break;
-                        default:               s << "normal";  break;
+                        case css_fw_bold:    s << "bold";    break;
+                        case css_fw_bolder:  s << "bolder";  break;
+                        case css_fw_lighter: s << "lighter"; break;
+                        default:
+                            if ( style->font_weight >= 1 && style->font_weight <= 1000 )
+                                s << lString8::itoa((int)style->font_weight);
+                            else
+                                s << "normal";
+                            break;
                     }
                 }
                 else if ( !is_top_node || style->isImportant(imp_bit_font_weight) )
@@ -4211,6 +4251,18 @@ static void writeSVGNode( LVStream * stream, ldomNode * node, bool forward_node_
                         svalue << " !important";
                     svalue << ";";
                 }
+            }
+            // font-width (stored in tenths of a percent)
+            if ( (is_top_node ? style->font_width != css_fwd_normal : style->font_width != pstyle->font_width)
+                    || style->isImportant(imp_bit_font_width) ) {
+                int tenths = style->font_width ? style->font_width : css_fwd_normal;
+                svalue << "font-width: " << lString8::itoa(tenths / 10);
+                if ( tenths % 10 )
+                    svalue << "." << lString8::itoa(tenths % 10);
+                svalue << "%";
+                if ( style->isImportant(imp_bit_font_width) )
+                    svalue << " !important";
+                svalue << ";";
             }
             // color
             if ( is_top_node || !(style->color == pstyle->color) || style->isImportant(imp_bit_color) ) {
@@ -4348,7 +4400,8 @@ static void writeSVGNode( LVStream * stream, ldomNode * node, bool forward_node_
 static void addAtImportCssFiles(ldomDocument * document, lString32 cssFile, lString32Collection & cssFiles); // defined just below writeNodeEx()
 
 static void writeNodeEx( LVStream * stream, ldomNode * node, lString32Collection & cssFiles, LVStream * extra_stream, int wflags=0,
-    ldomXPointerEx startXP=ldomXPointerEx(), ldomXPointerEx endXP=ldomXPointerEx(), int indentBaseLevel=-1)
+    ldomXPointerEx startXP=ldomXPointerEx(), ldomXPointerEx endXP=ldomXPointerEx(), int indentBaseLevel=-1,
+    ldomXPointerEx * currentXP=NULL, const ldomXPointerEx * startNodeXP=NULL, const ldomXPointerEx * endNodeXP=NULL)
 {
     bool isStartNode = false;
     bool isEndNode = false;
@@ -4356,48 +4409,46 @@ static void writeNodeEx( LVStream * stream, ldomNode * node, lString32Collection
     bool isBeforeEnd = false;
     bool containsStart = false;
     bool containsEnd = false;
+    // We used to recompute ldomXPointerEx(node, 0) at each recursive
+    // step, but that can be expensive on huge flat DOMs because it has
+    // to rebuild the node path from parent/sibling indexes. It is
+    // cheaper to compute the initial xpointer once, then update it
+    // while descending/ascending recursion. These locals back the
+    // optional XPointer parameters during that recursion.
+    ldomXPointerEx currentXPBacking;
+    ldomXPointerEx startNodeXPBacking;
+    ldomXPointerEx endNodeXPBacking;
 
     if ( !startXP.isNull() && !endXP.isNull() ) {
-        ldomXPointerEx currentEXP = ldomXPointerEx(node, 0);
-        // Use start (offset=0) of text node for comparisons, but keep original XPointers
-        ldomXPointerEx startEXP = ldomXPointerEx( startXP );
-        startEXP.setOffset(0);
-        ldomXPointerEx endEXP = ldomXPointerEx( endXP );
-        endEXP.setOffset(0);
-        if (currentEXP == startEXP)
-            isStartNode = true;
-        if (currentEXP == endEXP)
-            isEndNode = true;
-        if ( currentEXP.compare( startEXP ) >= 0 ) {
-            isAfterStart = true;
+        if ( !currentXP ) {
+            // Initial call: compute these once
+            currentXPBacking = ldomXPointerEx(node, 0);
+            currentXP = &currentXPBacking;
+            // Use start/end with offset=0 for node comparisons, but keep the
+            // original XPointers for text slicing below.
+            startNodeXPBacking = ldomXPointerEx( startXP );
+            startNodeXPBacking.setOffset(0);
+            startNodeXP = &startNodeXPBacking;
+            endNodeXPBacking = ldomXPointerEx( endXP );
+            endNodeXPBacking.setOffset(0);
+            endNodeXP = &endNodeXPBacking;
         }
-        if ( currentEXP.compare( endEXP ) <= 0 ) {
-            isBeforeEnd = true;
-        }
-        ldomNode *tmp;
-        tmp = startXP.getNode();
-        while (tmp) {
-            if (tmp == node) {
-                containsStart = true;
-                break;
-            }
-            tmp = tmp->getParentNode();
-        }
-        tmp = endXP.getNode();
-        while (tmp) {
-            if (tmp == node) {
-                containsEnd = true;
-                break;
-            }
-            tmp = tmp->getParentNode();
-        }
+        int cmpStart = currentXP->compare( *startNodeXP );
+        int cmpEnd = currentXP->compare( *endNodeXP );
+        isStartNode = cmpStart == 0;
+        isEndNode = cmpEnd == 0;
+        isAfterStart = cmpStart >= 0;
+        isBeforeEnd = cmpEnd <= 0;
+        containsStart = currentXP->isPathPrefixOf( *startNodeXP );
+        containsEnd = currentXP->isPathPrefixOf( *endNodeXP );
     }
     else {
+        // Whole subtree: no comparison and no XPointer maintenance needed
         containsStart = true;
         containsEnd = true;
         isAfterStart = true;
         isBeforeEnd = true;
-        // but not isStartNode nor isEndNode, as these use startXP and endXP
+        // but not isStartNode nor isEndNode: no actual start/end boundary node
     }
 
     bool isInitialNode = false;
@@ -4795,7 +4846,11 @@ static void writeNodeEx( LVStream * stream, ldomNode * node, lString32Collection
                 *stream << "\n";
             if ( ! isStylesheetTag ) {
                 for ( int i=0; i<(int)node->getChildCount(); i++ ) {
-                    writeNodeEx( stream, node->getChildNode(i), cssFiles, extra_stream, wflags, startXP, endXP, indentBaseLevel );
+                    bool moved = currentXP ? currentXP->child(i) : false;
+                    writeNodeEx( stream, node->getChildNode(i), cssFiles, extra_stream, wflags, startXP, endXP, indentBaseLevel,
+                        currentXP, startNodeXP, endNodeXP );
+                    if ( moved )
+                        currentXP->parent();
                 }
             }
             else {
@@ -4975,6 +5030,10 @@ ldomDocument::~ldomDocument()
 {
 #if BUILD_LITE!=1
     updateMap(); // NOLINT: Call to virtual function during destruction
+    // Our cache of LFormattedTextRefs may have some with a non-null LVFontRef
+    // keeping alive some font instances (eg. for initial-letter).
+    // Drop them before unregistering document fonts.
+    clearRendBlockCache();
 #endif
     _def_font.Clear();
     _fonts.clear();
@@ -5007,10 +5066,22 @@ public:
         LVStyleSheet *cached = cache.get(cssFile);
         if (cached) {
             dest.merge(*cached);
+            // Replay @font-face registrations with the current DocFragment's index.
+            // On a cache miss the registrations happened directly during parsing;
+            // on a cache hit we must re-register so each DocFragment that links
+            // the same CSS file gets its own scoped copy of the font.
+            const LVArray<LVStyleSheet::LVFontFaceDecl> & decls = cached->getFontFaceDecls();
+            for (int i = 0; i < decls.length(); i++) {
+                _document->registerFontFace(decls[i].url, decls[i].face, decls[i].weight, decls[i].width, decls[i].italic, decls[i].isLocal);
+            }
             return true;
         }
 
         LVStyleSheet *styleSheet = new LVStyleSheet(_document);
+        // This is the object that will be stored in StyleSheetCache below, so
+        // it (and anything merged into it from its own @import chain) needs
+        // to remember its @font-face decls for replay on future cache hits.
+        styleSheet->enableFontFaceDeclTracking();
         lString32 codeBase = cssFile;
         LVExtractLastPathElement(codeBase);
         LVContainerRef container = _document->getContainer();
@@ -5143,9 +5214,11 @@ bool ldomDocument::setRenderProps( int width, int dy, bool /*showCover*/, int /*
     s->font_family = def_font->getFontFamily();
     s->font_size = css_length_t(css_val_screen_px, def_font->getSize()); // we use screen_px, as we got the real font size from FontManager
     s->font_name = def_font->getTypeFace();
-    s->font_weight = css_fw_400;
+    s->font_weight = 400;
+    s->font_width = css_fwd_normal;
     s->font_style = css_fs_normal;
     s->font_features = css_length_t(css_val_unspecified, 0);
+    s->font_optical_sizing = css_fos_auto; // CSS initial value; enables opsz auto-injection
     s->text_indent = css_length_t(css_val_screen_px, 0);
     s->line_height = css_length_t(css_val_unspecified, css_generic_normal); // line-height: normal
     s->letter_spacing = css_length_t(css_val_unspecified, css_generic_normal); // letter-spacing: normal
@@ -5954,12 +6027,25 @@ bool lxmlDocBase::deserializeMaps( SerialBuf & buf )
 }
 #endif
 
-bool IsEmptySpace( const lChar32 * text, int len )
+static bool IsEmptySpace( const lChar32 * text, int len )
 {
    for (int i=0; i<len; i++)
       if ( text[i]!=' ' && text[i]!='\r' && text[i]!='\n' && text[i]!='\t')
          return false;
    return true;
+}
+
+bool ldomNode::isWhitespaceText() const
+{
+    if ( !isText() )
+        return false;
+    const lString8 s8(getText8());
+    const lChar8 * text = s8.c_str();
+    int len = s8.length();
+    for ( int i=0; i<len; i++ )
+        if ( text[i]!=' ' && text[i]!='\r' && text[i]!='\n' && text[i]!='\t' )
+            return false;
+    return true;
 }
 
 
@@ -6368,6 +6454,7 @@ void ldomNode::ensureFirstLetter(bool initStyle) {
                         // Skip leading non-letter characters (spaces, punctuation, etc.)
                         // until we find the first actual letter
                         bool foundFirstLetter = false;
+                        int foundNonLetterIndex = -1;
                         while ( i < len ) {
                             lUInt16 props = lGetCharProps(text[i]);
                             if ( props & (CH_PROP_UPPER | CH_PROP_LOWER | CH_PROP_DIGIT | CH_PROP_SIGN) ) {
@@ -6375,7 +6462,28 @@ void ldomNode::ensureFirstLetter(bool initStyle) {
                                 foundFirstLetter = true;
                                 break;
                             }
+                            else if ( !(props & CH_PROP_SPACE) ) {
+                                // Found another kind of char that is visible
+                                // if we happen to not get foundFirstLetter in this text node,
+                                // we will have to use it as first letter, even if some letters
+                                // are found in a sibling element (ie. <p>(<em>Letter</em>) as
+                                // we can't wrap across text nodes.
+                                // This is as Firefox and Edge do.
+                                foundNonLetterIndex = i;
+                                // We could either add or not "&& foundNonLetterIndex < 0" to the check
+                                // above to start grabbing below from the first non-space or the last one,
+                                // which would give different results.
+                                // Not adding it does as Firefox.
+                                // Adding it would do more as Edge (except that Edge would stop
+                                // depending on other conditions).
+                                // Let's do simple, as Firefox.
+                            }
                             i++;
+                        }
+                        if ( !foundFirstLetter && foundNonLetterIndex >= 0 ) {
+                            // This first non-letter non-space should act as our first letter.
+                            foundFirstLetter = true;
+                            i = foundNonLetterIndex;
                         }
                         // Now grab any trailing modifiers/punctuation that are part of the first letter
                         if ( foundFirstLetter ) {
@@ -6584,6 +6692,33 @@ static void copyRendMethodFromSources(ldomNode * node) {
         if ( source ) {
             if ( source->isElement() ) {
                 node->setRendMethod( source->getRendMethod() );
+                lUInt16 source_node_id = source->getNodeId();
+                if ( source_node_id == el_floatBox || source_node_id == el_inlineBox ) {
+                    // On these elements, initNodeRendMethod() has reported on them
+                    // a few specific styles from their child. But it skips cloneNodes,
+                    // and these styles are required for rendering floats and inlineboxes
+                    // part of the first line sequence. Let's do the same here.
+                    css_style_ref_t source_style = source->getStyle();
+                    css_style_ref_t node_style = node->getStyle();
+                    css_style_ref_t style( new css_style_rec_t );
+                    copystyle(node_style, style);
+                    bool style_changed = false;
+                    if ( node_style->display != source_style->display ) {
+                        style->display = source_style->display;
+                        style_changed = true;
+                    }
+                    if ( source_node_id == el_floatBox && node_style->float_ != source_style->float_ ) {
+                        style->float_ = source_style->float_;
+                        style_changed = true;
+                    }
+                    if ( source_node_id == el_inlineBox && !(node_style->vertical_align == source_style->vertical_align) ) {
+                        style->vertical_align = source_style->vertical_align;
+                        style_changed = true;
+                    }
+                    if ( style_changed ) {
+                        node->setStyle(style);
+                    }
+                }
             }
             else {
                 // Not really needed, but safer, and let's have ~i (inline)
@@ -6724,14 +6859,12 @@ void ldomNode::autoboxChildren( int startIndex, int endIndex, bool handleFloatin
     // (Note: did not check how floats inside <PRE> are supposed to work)
     if ( !pre ) {
         while ( firstNonEmpty<=endIndex && getChildNode(firstNonEmpty)->isText() ) {
-            lString32 s = getChildNode(firstNonEmpty)->getText();
-            if ( !IsEmptySpace(s.c_str(), s.length() ) )
+            if ( !getChildNode(firstNonEmpty)->isWhitespaceText() )
                 break;
             firstNonEmpty++;
         }
         while ( lastNonEmpty>=endIndex && getChildNode(lastNonEmpty)->isText() ) {
-            lString32 s = getChildNode(lastNonEmpty)->getText();
-            if ( !IsEmptySpace(s.c_str(), s.length() ) )
+            if ( !getChildNode(lastNonEmpty)->isWhitespaceText() )
                 break;
             lastNonEmpty--;
         }
@@ -6742,8 +6875,7 @@ void ldomNode::autoboxChildren( int startIndex, int endIndex, bool handleFloatin
                 hasInline = true;
                 if ( !hasNonEmptyInline ) {
                     if (node->isText()) {
-                        lString32 s = node->getText();
-                        if ( !IsEmptySpace(s.c_str(), s.length() ) ) {
+                        if ( !node->isWhitespaceText() ) {
                             hasNonEmptyInline = true;
                         }
                     }
@@ -6874,8 +7006,7 @@ bool ldomNode::cleanIfOnlyEmptyTextInline( bool handleFloating )
     for ( ; i>=0; i-- ) {
         ldomNode * node = getChildNode(i);
         if ( node->isText() ) {
-            lString32 s = node->getText();
-            if ( !IsEmptySpace(s.c_str(), s.length() ) ) {
+            if ( !node->isWhitespaceText() ) {
                 return false;
             }
         }
@@ -6913,8 +7044,7 @@ bool ldomNode::hasNonEmptyInlineContent( bool ignoreFloats )
     // padding top/bottom (and height if check ENSURE_STYLE_HEIGHT)
     // if these will introduce some content.
     if ( isText() ) {
-        lString32 s = getText();
-        return !IsEmptySpace(s.c_str(), s.length() );
+        return !isWhitespaceText();
     }
     if (getNodeId() == el_br) {
         return true;
@@ -6987,14 +7117,12 @@ ldomNode * ldomNode::boxWrapChildren( int startIndex, int endIndex, lUInt16 elem
     int lastNonEmpty = endIndex;
     if (!pre) {
         while ( firstNonEmpty<=endIndex && getChildNode(firstNonEmpty)->isText() ) {
-            lString32 s = getChildNode(firstNonEmpty)->getText();
-            if ( !IsEmptySpace(s.c_str(), s.length() ) )
+            if ( !getChildNode(firstNonEmpty)->isWhitespaceText() )
                 break;
             firstNonEmpty++;
         }
         while ( lastNonEmpty>=endIndex && getChildNode(lastNonEmpty)->isText() ) {
-            lString32 s = getChildNode(lastNonEmpty)->getText();
-            if ( !IsEmptySpace(s.c_str(), s.length() ) )
+            if ( !getChildNode(lastNonEmpty)->isWhitespaceText() )
                 break;
             lastNonEmpty--;
         }
@@ -7061,8 +7189,7 @@ int initTableRendMethods( ldomNode * enode, int state )
             if ( child->getNodeId() == el_autoBoxing && child->getChildCount() == 1 && child->getChildNode(0)->isText()) {
                 // A text node wrapped in an <autoBoxing> because it was surrounded
                 // by non-inline elements (the other table subelements)
-                lString32 s = child->getChildNode(0)->getText();
-                if ( IsEmptySpace(s.c_str(), s.length()) ) {
+                if ( child->getChildNode(0)->isWhitespaceText() ) {
                     is_whitespace = true;
                 }
             }
@@ -7073,8 +7200,7 @@ int initTableRendMethods( ldomNode * enode, int state )
             // by the XML parsers, but we may see some when completing
             // incomplete tables or when white-space:pre, or in case of
             // style changes (inline > table) after a book has been loaded.
-            lString32 s = child->getText();
-            if ( IsEmptySpace(s.c_str(), s.length()) ) {
+            if ( child->isWhitespaceText() ) {
                 is_whitespace = true;
             }
         }
@@ -7574,8 +7700,7 @@ void ldomNode::initNodeRendMethod()
                     // are all empty text.
                     for ( int i=0; i < getChildCount(); i++ ) {
                         if ( getChildNode(i)->isText() ) {
-                            lString32 s = getChildNode(i)->getText();
-                            if ( !IsEmptySpace(s.c_str(), s.length() ) ) {
+                            if ( !getChildNode(i)->isWhitespaceText() ) {
                                 has_non_empty_text_nodes = true;
                                 break;
                             }
@@ -7619,14 +7744,12 @@ void ldomNode::initNodeRendMethod()
                             // Remove any preceeding or following empty text nodes (there can't
                             // be consecutive text nodes) so we don't get spurious empty lines.
                             if ( i < getChildCount()-1 && getChildNode(i+1)->isText() ) {
-                                lString32 s = getChildNode(i+1)->getText();
-                                if ( IsEmptySpace(s.c_str(), s.length() ) ) {
+                                if ( getChildNode(i+1)->isWhitespaceText() ) {
                                     removeChildren(i+1, i+1);
                                 }
                             }
                             if ( i > 0 && getChildNode(i-1)->isText() ) {
-                                lString32 s = getChildNode(i-1)->getText();
-                                if ( IsEmptySpace(s.c_str(), s.length() ) ) {
+                                if ( getChildNode(i-1)->isWhitespaceText() ) {
                                     removeChildren(i-1, i-1);
                                     i--; // update our position
                                 }
@@ -7813,8 +7936,22 @@ void ldomNode::initNodeRendMethod()
                 // a cache file is used, and we'll end up being erm_final anyway).
                 // But let's keep it, in case it handles some edge cases.
             } else {
+                bool skipAutoboxLoop = false;
+                // Most mixed-content HTML nodes only have block children plus
+                // formatting whitespace text nodes. Drop these ignorable text
+                // runs in one compaction pass before the older autobox loop,
+                // so we don't pay for thousands of middle-of-array removals.
+                if ( removeStandaloneWhitespaceTextChildrenInMixedContent(handleFloating) ) {
+                    detectChildTypes( this, hasBlockItems, hasInline, hasInternalTableItems, hasFloating, handleFloating );
+                    if ( !hasInline ) {
+                        // If only block-ish children remain after that cleanup,
+                        // we can avoid the autobox pass entirely.
+                        setRendMethod( erm_block );
+                        skipAutoboxLoop = true;
+                    }
+                }
                 // cleanup or autobox
-                int i=getChildCount()-1;
+                int i = skipAutoboxLoop ? -1 : getChildCount()-1;
                 for ( ; i>=0; i-- ) {
                     ldomNode * node = getChildNode(i);
 
@@ -7879,8 +8016,7 @@ void ldomNode::initNodeRendMethod()
                             int run_in_idx = inBetweenTextNode ? i-2 : i-1;
                             int block_idx = i;
                             if ( inBetweenTextNode ) {
-                                lString32 text = inBetweenTextNode->getText();
-                                if ( IsEmptySpace(text.c_str(), text.length() ) ) {
+                                if ( inBetweenTextNode->isWhitespaceText() ) {
                                     removeChildren(i-1, i-1);
                                     block_idx = i-1;
                                 }
@@ -7969,8 +8105,7 @@ void ldomNode::initNodeRendMethod()
                 int cm = child->getRendMethod();
                 int is_whitespace = false;
                 if ( child->getNodeId() == el_autoBoxing && child->getChildCount() == 1 && child->getChildNode(0)->isText() ) {
-                    lString32 s = child->getChildNode(0)->getText();
-                    if ( IsEmptySpace(s.c_str(), s.length()) )
+                    if ( child->getChildNode(0)->isWhitespaceText() )
                         is_whitespace = true;
                 }
                 if ( cd == css_d_table_cell ) {
@@ -8061,8 +8196,7 @@ void ldomNode::initNodeRendMethod()
             int cm = child->getRendMethod();
             int is_whitespace = false;
             if ( child->getNodeId() == el_autoBoxing && child->getChildCount() == 1 && child->getChildNode(0)->isText() ) {
-                lString32 s = child->getChildNode(0)->getText();
-                if ( IsEmptySpace(s.c_str(), s.length()) )
+                if ( child->getChildNode(0)->isWhitespaceText() )
                     is_whitespace = true;
             }
             bool is_misparented = false;
@@ -8302,8 +8436,7 @@ void ldomNode::initNodeRendMethod()
                         elemId = child->getNodeId();
                     }
                     else {
-                        lString32 s = child->getText();
-                        elemId = IsEmptySpace(s.c_str(), s.length()) ? -2 : -1;
+                        elemId = child->isWhitespaceText() ? -2 : -1;
                         // When meeting an empty space (elemId==-2), we'll delay wrapping
                         // decision to when we process the next node.
                         // We'll also not start a wrap with it.
@@ -8391,8 +8524,7 @@ void ldomNode::initNodeRendMethod()
                             elemId = child->getNodeId();
                         }
                         else {
-                            lString32 s = child->getText();
-                            elemId = IsEmptySpace(s.c_str(), s.length()) ? -2 : -1;
+                            elemId = child->isWhitespaceText() ? -2 : -1;
                             // When meeting an empty space (elemId==-2), we'll delay wrapping
                             // decision to when we process the next node.
                             // We'll also not start a wrap with it.
@@ -8979,6 +9111,11 @@ bool ldomNode::applyNodeStylesheet()
 
     bool stylesheetChanged = false;
 
+    // Remember this DocFragment's index for the duration of CSS
+    // parsing, so registerFontFace() can scope @font-face rules to this DocFragment.
+    if ( getNodeId() == el_DocFragment )
+        getDocument()->setParsingDocFragmentIdx((int)getNodeIndex());
+
     if ( getNodeId() == el_DocFragment && hasAttribute(attr_StyleSheet) ) {
         getDocument()->_stylesheet.push();
         stylesheetChanged = getDocument()->parseStyleSheet(getAttributeValue(attr_StyleSheet));
@@ -9000,6 +9137,10 @@ bool ldomNode::applyNodeStylesheet()
             }
         }
     }
+
+    if ( getNodeId() == el_DocFragment )
+        getDocument()->setParsingDocFragmentIdx(-1);
+
     return stylesheetChanged;
 #endif
     return false;
@@ -9357,6 +9498,9 @@ void ldomDocumentWriter::OnTagClose( const lChar32 *, const lChar32 * tagname, b
     // handle. So, here below, we check that both id and curNodeId match the
     // element id we check for.
 
+    if ( id == el_style && curNodeId == el_style )
+        _inHeadStyle = false;
+
     // Parse <link rel="stylesheet">, put the css file link in _stylesheetLinks.
     // They will be added to <body><stylesheet> when we meet <BODY>
     // (duplicated in ldomDocumentWriterFilter::OnTagClose)
@@ -9468,7 +9612,6 @@ void ldomDocumentWriter::OnText( const lChar32 * text, int len, lUInt32 flags )
     // Accumulate <HEAD><STYLE> content
     if (_inHeadStyle) {
         _headStyleText << lString32(text, len);
-        _inHeadStyle = false;
         return;
     }
 
@@ -9975,7 +10118,63 @@ bool ldomXPointer::isFinalNode() const
     return false;
 }
 
+static ldomNode * findCloneNodeBySource(ldomNode * root, ldomNode * source)
+{
+    if ( !root || !source )
+        return NULL;
+    ldomNode * n = root;
+    int index = 0;
+    while ( true ) {
+        if ( index == 0 && n->getNodeId() == el_cloneNode && n->getCloneNodeSource() == source ) {
+            return n;
+        }
+        if ( index < n->getChildCount() ) {
+            n = n->getChildNode(index);
+            index = 0;
+            continue;
+        }
+        index = n->getNodeIndex() + 1;
+        if ( n == root ) {
+            break;
+        }
+        n = n->getParentNode();
+    }
+    return NULL;
+}
+
+static ldomNode * findFirstLineCloneForNode(ldomNode * node)
+{
+    if ( !node )
+        return NULL;
+    ldomNode * current = node;
+    ldomNode * ancestor = node;
+    while ( ancestor ) {
+        if ( !ancestor->hasAttribute(attr_HasFirstLine) ) {
+            ancestor = ancestor->getParentNode();
+            continue;
+        }
+        ldomNode * firstLineElem = ancestor->getUnboxedFirstChild(true, el_pseudoElem);
+        if ( !firstLineElem || !firstLineElem->hasAttribute(attr_FirstLine) ) {
+            ancestor = ancestor->getParentNode();
+            continue;
+        }
+        ldomNode * clone = findCloneNodeBySource(firstLineElem, current);
+        if ( !clone ) {
+            ancestor = ancestor->getParentNode();
+            continue;
+        }
+        // Continue from the clone we just found so outer ::first-line ancestors
+        // can resolve clone-of-clone chains for nested first-line content.
+        current = clone;
+        ancestor = current->getParentNode();
+    }
+    return current != node ? current : NULL;
+}
+
 /// create xpointer from doc point
+// (This should always returns a xpointer to the source node: when around a ::first-line,
+// whether we are on the first line and actually on a cloneNode or a second line and on
+// the original source node, it would return the source node.)
 ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool strictBounds, ldomNode * fromNode )
 {
     //
@@ -10089,7 +10288,7 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
         if (pt.x >= flt->x && pt.x < flt->x + flt->width && pt.y >= flt->y && pt.y < flt->y + (int)flt->height ) {
             // pt is inside this float.
             // (For floats in ::first-line, srctext->object references the original float element,
-            // and never the clondeNode, so no need to use getEffectiveNode() here.)
+            // and never the cloneNode, so no need to use getEffectiveNode() here.)
             ldomNode * node = (ldomNode *) flt->srctext->object; // floatBox node
             ldomXPointer inside_ptr = createXPointer( orig_pt, direction, strictBounds, node );
             if ( !inside_ptr.isNull() ) {
@@ -10100,6 +10299,30 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
             // (Or should we let just go on looking only at the text in the original final node?)
         }
         // If no containing float, go on looking at the text of the original final node
+    }
+
+    // Then, look in oversized inlineBoxes (such as an initial-letter), which can extend
+    // over later line boxes (no need to do this when !PT_DIR_EXACT).
+    if ( direction == PT_DIR_EXACT ) {
+        int icount = txtform->GetOversizedInlineBoxCount();
+        for ( int i = 0; i < icount; i++ ) {
+            const src_text_fragment_t * src = txtform->GetSrcInfo(txtform->GetOversizedInlineBoxSrcIndex(i));
+            ldomNode * node = src ? (ldomNode *)src->object : NULL;
+            if ( !node ) {
+                continue;
+            }
+            lvRect boxRect;
+            if ( !getInitialLetterInlineBoxInkRect(node, boxRect) ) {
+                node->getAbsRect( boxRect );
+            }
+            if ( boxRect.isPointInside(orig_pt) ) {
+                ldomXPointer inside_ptr = createXPointer( orig_pt, direction, strictBounds, node );
+                if ( !inside_ptr.isNull() ) {
+                    return inside_ptr;
+                }
+                return ldomXPointer(node->getEffectiveNode(), 0);
+            }
+        }
     }
 
     // Look at words in the rendered final node (whether it's the original
@@ -10171,8 +10394,6 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
             // Found right word/image
             const src_text_fragment_t * src = txtform->GetSrcInfo(word->src_text_index);
             ldomNode * node = (ldomNode *)src->object;
-            // (For inline-boxes and images in ::first-line, srctext->object references the original
-            // element or image, and never the clondeNode, so no need to use getEffectiveNode() here.)
             if ( word->flags & LTEXT_WORD_IS_INLINE_BOX ) {
                 // pt is inside this inline-block inlineBox node
                 ldomXPointer inside_ptr = createXPointer( orig_pt, direction, strictBounds, node );
@@ -10180,18 +10401,29 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
                     return inside_ptr;
                 }
                 // Otherwise, return xpointer to the inlineBox itself
-                return ldomXPointer(node, 0);
+                return ldomXPointer(node->getEffectiveNode(), 0);
             }
             if ( word->flags & LTEXT_WORD_IS_IMAGE ) {
-                return ldomXPointer(node, 0);
+                // (We don't pass images as cloneNode, but be consistent)
+                return ldomXPointer(node->getEffectiveNode(), 0);
             }
             // It is a word
+            // If it happens to be a pseudoElem[FirstLetter], we will want to return a xpointer
+            // to the original source text node (as if there was no ::first-letter)
+            ldomNode * firstLetterTextNode = NULL;
+            if ( node->getEffectiveNodeId() == el_pseudoElem && node->hasEffectiveAttribute(attr_FirstLetter) ) {
+                firstLetterTextNode = node->getEffectiveFirstLetterTextNode();
+            }
             if ( find_first ) { // return xpointer to logical start of word
+                if ( firstLetterTextNode )
+                    return ldomXPointer( firstLetterTextNode->getEffectiveNode(), word->t.start );
                 if ( node->isEffectiveElement() ) // (see comment about <br/><br/> below)
                     return ldomXPointer(node->getEffectiveNode(), 0);
                 return ldomXPointer( node->getEffectiveNode(), word->t.start );
             }
             else { // return xpointer to logical end of word
+                if ( firstLetterTextNode )
+                    return ldomXPointer( firstLetterTextNode->getEffectiveNode(), word->t.start + word->t.len );
                 if ( node->isEffectiveElement() )
                     return ldomXPointer(node->getEffectiveNode(), 0);
                 return ldomXPointer( node->getEffectiveNode(), word->t.start + word->t.len );
@@ -10234,7 +10466,7 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
                     continue;
                 }
                 // (For inline-boxes and images in ::first-line, srctext->object references the original
-                // element or image, and never the clondeNode, so no need to use getEffectiveNode() here.)
+                // element or image, and never the cloneNode, so no need to use getEffectiveNode() here.)
                 if ( word->flags & LTEXT_WORD_IS_INLINE_BOX ) {
                     // pt is inside this inline-block inlineBox node
                     ldomXPointer inside_ptr = createXPointer( orig_pt, direction, strictBounds, node );
@@ -10242,17 +10474,24 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
                         return inside_ptr;
                     }
                     // Otherwise, return xpointer to the inlineBox itself
-                    return ldomXPointer(node, 0);
+                    return ldomXPointer(node->getEffectiveNode(), 0);
                 }
                 if ( word->flags & LTEXT_WORD_IS_IMAGE ) {
                     // Object (image)
                     #if 1
                     // return image object itself
-                    return ldomXPointer(node, 0);
+                    return ldomXPointer(node->getEffectiveNode(), 0);
                     #else
                     return ldomXPointer( node->getParentNode(),
                         node->getNodeIndex() + (( x < word->x + word->width/2 ) ? 0 : 1) );
                     #endif
+                }
+
+                // If it happens to be a pseudoElem[FirstLetter], we will want to return a xpointer
+                // to the original source text node (as if there was no ::first-letter)
+                ldomNode * firstLetterTextNode = NULL;
+                if ( node->getEffectiveNodeId() == el_pseudoElem && node->hasEffectiveAttribute(attr_FirstLetter) ) {
+                    firstLetterTextNode = node->getEffectiveFirstLetterTextNode();
                 }
 
                 // Found word, searching for letters
@@ -10260,27 +10499,10 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
                 lUInt16 width[512];
                 lUInt8 flg[512];
 
-                lString32 str = node->getEffectiveText();
-
-                // We need to transform the node text as it had been when
-                // rendered (the transform may change chars widths) for the
-                // XPointer offset to be correct
-                switch ( node->getParentNode()->getStyle()->text_transform ) {
-                    case css_tt_uppercase:
-                        str.uppercase();
-                        break;
-                    case css_tt_lowercase:
-                        str.lowercase();
-                        break;
-                    case css_tt_capitalize:
-                        str.capitalize();
-                        break;
-                    case css_tt_full_width:
-                        // str.fullWidthChars(); // disabled for now in lvrend.cpp
-                        break;
-                    default:
-                        break;
-                }
+                // (We measure the exact text fragment that was handed to AddSourceLine(),
+                // it already reflects text-transform and any ::first-letter split/substringing
+                // performed at renderFinalBlock time.)
+                lString32 str = src->t.text ? lString32(src->t.text, src->t.len) : lString32();
 
                 lUInt32 hints = WORD_FLAGS_TO_FNT_FLAGS(word->flags);
                 font->measureText( str.c_str()+word->t.start, word->t.len, width, flg, word->width+50, '?',
@@ -10309,6 +10531,8 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
                             // after the logical end of that RTL word
                         }
                     }
+                    if ( firstLetterTextNode )
+                        return ldomXPointer( firstLetterTextNode->getEffectiveNode(), word->t.start + pos );
                     if ( node->isEffectiveElement() ) // possibly some <br> or generated text not part of a text node
                         return ldomXPointer(node->getEffectiveNode(), 0);
                     // printf("word %d/%d, len=%d indice=%d (%d > %d + %d - %d)\n", w+1, wc, word->t.len,
@@ -10342,6 +10566,9 @@ ldomXPointer ldomDocument::createXPointer( lvPoint pt, int direction, bool stric
                             }
                             // Otherwise (not sure if can happen): use the default of word->t.len
                         }
+                    }
+                    if ( firstLetterTextNode ) {
+                        return ldomXPointer( firstLetterTextNode->getEffectiveNode(), word->t.start + pos );
                     }
                     if ( node->isEffectiveElement() ) // possibly some <br> or generated text not part of a text node
                         return ldomXPointer(node->getEffectiveNode(), 0);
@@ -10415,7 +10642,12 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
 
     if ( isNull() )
         return false;
-    ldomNode * p = isElement() ? getNode() : getNode()->getParentNode();
+    ldomNode * node = getNode();
+    // If provided a cloneNode, we should return the same rect as if call on its source.
+    // So, get the source node: we will jump to the cloneNode if it happens to be the one
+    // renderered and we should return its rect.
+    node = node->getEffectiveNode();
+    ldomNode * p = node->isText() ? node->getParentNode() : node;
     ldomNode * p0 = p;
     ldomNode * finalNode = NULL;
     if ( !p ) {
@@ -10429,7 +10661,23 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
         return false;
     }
     ldomNode * mainNode = doc->getRootNode();
-    for ( ; p; p = p->getParentNode() ) {
+    while ( p ) {
+        if ( p->isEffectiveBoxingInlineBox() || p->isEffectiveFloatingBox() ) {
+            RenderRectAccessor fmt( p );
+            if ( RENDER_RECT_HAS_FLAG(fmt, BOX_IS_DISCARDED) ) {
+                // Our inlineBox/floatBox got a clone, and it is that clone that ended up
+                // being rendered (because ::first-line and actually on the first line)
+                // and flagged our source with BOX_IS_DISCARDED.
+                // Jump to that clone, and go on looking for its parent erm_final.
+                ldomNode * cloneNode = findFirstLineCloneForNode(node);
+                if ( cloneNode && cloneNode != p ) {
+                    p = cloneNode->isEffectiveText() ? cloneNode->getParentNode() : cloneNode;
+                    p0 = p;
+                    finalNode = NULL;
+                    continue;
+                }
+            }
+        }
         int rm = p->getRendMethod();
         if ( rm == erm_final ) {
             if ( doc->getDOMVersionRequested() < 20180524 && p->getStyle()->display == css_d_list_item_legacy ) {
@@ -10454,6 +10702,7 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
         }
         if ( p==mainNode )
             break;
+        p = p->getParentNode();
     }
 
     if ( finalNode==NULL ) {
@@ -10501,7 +10750,6 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
         LFormattedTextRef txtform;
         finalNode->renderFinalBlock( txtform, &fmt, inner_width );
 
-        ldomNode *node = getNode();
         int offset = getOffset();
 ////        ldomXPointerEx xp(node, offset);
 ////        if ( !node->isText() ) {
@@ -10548,9 +10796,6 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
         // scanning the next lines
         int firstLineSrcIndex = -1;
         int laterLineSrcIndex = -1;
-        // It seems we are always called on a xpointer referencing a real node, and never a cloneNode.
-        // The following has not been tested when being called on a xpointer to a cloneNode.
-
         ldomXPointerEx xp(node, offset);
         // printf("getRect(%s)\n", LCSTR(xp.toStringV1()));
         for ( int i=0; i<txtform->GetSrcCount(); i++ ) {
@@ -10559,7 +10804,7 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
             if ( isObject && src->o.objflags & LTEXT_OBJECT_IS_FLOAT ) // skip floats
                 continue;
             bool is_first_line_clone = src->flags & LTEXT_IS_FIRST_LINE_CLONE;
-            if ( src->object == node || (is_first_line_clone && src->object && ((ldomNode*)(src->object))->getEffectiveNode() == node)) {
+            if ( src->object && ((ldomNode*)(src->object))->getEffectiveNode() == node ) {
                 /*
                 printf(" if (%x==%x || %x==%x)\n", src->object, node , ((ldomNode*)(src->object))->getEffectiveNode(), node);
                 printf(" %d %s %s vs. %d\n", i, LCSTR(ldomXPointer((ldomNode*)(src->object),src->t.offset).toStringV1()),
@@ -10586,7 +10831,7 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
                     }
                     // otherwise fallback to work on that node
                 }
-                else if ( node->getNodeId() == el_pseudoElem && node->hasAttribute(attr_FirstLetter) ) {
+                else if ( node->getEffectiveNodeId() == el_pseudoElem && node->hasEffectiveAttribute(attr_FirstLetter) ) {
                     // We were called (by the xpFirstLetter.getRect() just above) on
                     // a pseudoElem FirstLetter. For it to get access to the text,
                     // we can just (for the code that follows) have our "node"
@@ -10712,7 +10957,7 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
                         else if (word->src_text_index == srcIndex) {
                             // Found word in that exact source text node
                             if ( word->flags & (LTEXT_WORD_IS_IMAGE|LTEXT_WORD_IS_INLINE_BOX) ) {
-                                // An image is the single thing in its srcIndex
+                                // An image or inline-box is the single thing in its srcIndex
                                 rect.top = rc.top + frmline->y;
                                 rect.bottom = rect.top + frmline->height;
                                 rect.left = word->x + rc.left + frmline->x;
@@ -10779,7 +11024,7 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
                                 LVFont *font = (LVFont *)src->t.font;
                                 lUInt16 w[512];
                                 lUInt8 flg[512];
-                                lString32 str = node->getEffectiveText();
+                                lString32 str = src->t.text ? lString32(src->t.text, src->t.len) : lString32();
                                 if (offset == word->t.start && str.empty()) {
                                     rect.left = word->x + rc.left + frmline->x;
                                     rect.top = rc.top + frmline->y;
@@ -10791,26 +11036,6 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
                                             *ctxFlags |= RECT_CTX_IS_RTL;
                                     }
                                     return true;
-                                }
-                                // We need to transform the node text as it had been when
-                                // rendered (the transform may change chars widths) for the
-                                // rect to be correct
-                                css_text_transform_t text_transform = src->object ?  ((ldomNode*)(src->object))->getParentNode()->getStyle()->text_transform : css_tt_none;
-                                switch ( text_transform ) {
-                                    case css_tt_uppercase:
-                                        str.uppercase();
-                                        break;
-                                    case css_tt_lowercase:
-                                        str.lowercase();
-                                        break;
-                                    case css_tt_capitalize:
-                                        str.capitalize();
-                                        break;
-                                    case css_tt_full_width:
-                                        // str.fullWidthChars(); // disabled for now in lvrend.cpp
-                                        break;
-                                    default:
-                                        break;
                                 }
                                 lUInt32 hints = WORD_FLAGS_TO_FNT_FLAGS(word->flags);
                                 font->measureText(
@@ -10837,58 +11062,49 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
                                     rect.right = rect.left + 1;
                                 }
                                 if (extended) { // get width of char at offset
-                                    if (offset == word->t.start && word->t.len == 1) {
-                                        // With CJK chars, the measured width seems
-                                        // less correct than the one measured while
-                                        // making words. So use the calculated word
-                                        // width for one-char-long words instead
-                                        if ( word_is_rtl )
-                                            rect.left = rect.right - word->width;
-                                        else
-                                            rect.right = rect.left + word->width;
+                                    // With one-char-long words, the measured width seems less correct than the one
+                                    // measured while making words (noticed with CJK words). Use it instead.
+                                    int chw = word->t.len == 1 ? word->width : w[ offset - word->t.start ] - chx;
+                                    bool hyphen_added = false;
+                                    if ( offset == word->t.start + word->t.len - 1
+                                            && (word->flags & LTEXT_WORD_CAN_HYPH_BREAK_LINE_AFTER)
+                                            && !src->lang_cfg->hideHyphenationMark() ) {
+                                        // if offset is the end of word, and this word has
+                                        // been hyphenated, includes the hyphen width
+                                        chw += font->getHyphenWidth();
+                                        // We then should not account for the right side
+                                        // bearing below
+                                        hyphen_added = true;
+                                    }
+                                    if ( word_is_rtl ) {
+                                        rect.left = rect.right - chw;
+                                        if ( !hyphen_added ) {
+                                            // Also remove our added letter spacing for justification
+                                            // from the left, to have cleaner highlights.
+                                            rect.left += word->added_letter_spacing;
+                                        }
                                     }
                                     else {
-                                        int chw = w[ offset - word->t.start ] - chx;
-                                        bool hyphen_added = false;
-                                        if ( offset == word->t.start + word->t.len - 1
-                                                && (word->flags & LTEXT_WORD_CAN_HYPH_BREAK_LINE_AFTER) ) {
-                                            // if offset is the end of word, and this word has
-                                            // been hyphenated, includes the hyphen width
-                                            chw += font->getHyphenWidth();
-                                            // We then should not account for the right side
-                                            // bearing below
-                                            hyphen_added = true;
+                                        rect.right = rect.left + chw;
+                                        if ( !hyphen_added ) {
+                                            // Also remove our added letter spacing for justification
+                                            // from the right, to have cleaner highlights.
+                                            rect.right -= word->added_letter_spacing;
                                         }
-                                        if ( word_is_rtl ) {
-                                            rect.left = rect.right - chw;
-                                            if ( !hyphen_added ) {
-                                                // Also remove our added letter spacing for justification
-                                                // from the left, to have cleaner highlights.
-                                                rect.left += word->added_letter_spacing;
-                                            }
-                                        }
-                                        else {
-                                            rect.right = rect.left + chw;
-                                            if ( !hyphen_added ) {
-                                                // Also remove our added letter spacing for justification
-                                                // from the right, to have cleaner highlights.
-                                                rect.right -= word->added_letter_spacing;
-                                            }
-                                        }
-                                        if (adjusted) {
-                                            // Extend left or right if this glyph overflows its
-                                            // origin/advance box (can happen with an italic font,
-                                            // or with a regular font on the right of the letter 'f'
-                                            // or on the left of the letter 'J').
-                                            // Only when negative (overflow) and not when positive
-                                            // (which are more frequent), mostly to keep some good
-                                            // looking rectangles on the sides when highlighting
-                                            // multiple lines.
-                                            rect.left += font->getLeftSideBearing(str[offset], true);
-                                            if ( !hyphen_added )
-                                                rect.right -= font->getRightSideBearing(str[offset], true);
-                                            // Should work wheter rtl or ltr
-                                        }
+                                    }
+                                    if (adjusted) {
+                                        // Extend left or right if this glyph overflows its
+                                        // origin/advance box (can happen with an italic font,
+                                        // or with a regular font on the right of the letter 'f'
+                                        // or on the left of the letter 'J').
+                                        // Only when negative (overflow) and not when positive
+                                        // (which are more frequent), mostly to keep some good
+                                        // looking rectangles on the sides when highlighting
+                                        // multiple lines.
+                                        rect.left += font->getLeftSideBearing(str[offset], true);
+                                        if ( !hyphen_added )
+                                            rect.right -= font->getRightSideBearing(str[offset], true);
+                                        // Should work whether rtl or ltr
                                     }
                                     // Ensure we always return a non-zero width, even for zero-width
                                     // chars or collapsed spaces (to avoid isEmpty() returning true
@@ -10969,7 +11185,7 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
                         LVFont *font = (LVFont *)src->t.font;
                         lUInt16 w[512];
                         lUInt8 flg[512];
-                        lString32 str = node->getEffectiveText();
+                        lString32 str = src->t.text ? lString32(src->t.text, src->t.len) : lString32();
                         // With "|| (extended && offset < word->t.start)" added to the first if
                         // above, we may now be here with: offset = word->t.start = 0
                         // and a node->getText() returning THE lString32::empty_str:
@@ -10986,26 +11202,6 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
                             rect.bottom = rect.top + frmline->height;
                             // No ctxFlags to set
                             return true;
-                        }
-                        // We need to transform the node text as it had been when
-                        // rendered (the transform may change chars widths) for the
-                        // rect to be correct
-                        css_text_transform_t text_transform = src->object ?  ((ldomNode*)(src->object))->getParentNode()->getStyle()->text_transform : css_tt_none;
-                        switch ( text_transform ) {
-                            case css_tt_uppercase:
-                                str.uppercase();
-                                break;
-                            case css_tt_lowercase:
-                                str.lowercase();
-                                break;
-                            case css_tt_capitalize:
-                                str.capitalize();
-                                break;
-                            case css_tt_full_width:
-                                // str.fullWidthChars(); // disabled for now in lvrend.cpp
-                                break;
-                            default:
-                                break;
                         }
                         lUInt32 hints = WORD_FLAGS_TO_FNT_FLAGS(word->flags);
                         font->measureText(
@@ -11025,44 +11221,38 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
                         //rect.top = word->y + rc.top + frmline->y + frmline->baseline;
                         rect.top = rc.top + frmline->y;
                         if (extended) { // get width of char at offset
-                            if (offset == word->t.start && word->t.len == 1) {
-                                // With CJK chars, the measured width seems
-                                // less correct than the one measured while
-                                // making words. So use the calculated word
-                                // width for one-char-long words instead
-                                rect.right = rect.left + word->width;
+                            // With one-char-long words, the measured width seems less correct than the one
+                            // measured while making words (noticed with CJK words). Use it instead.
+                            int chw = word->t.len == 1 ? word->width : w[ offset - word->t.start ] - chx;
+                            bool hyphen_added = false;
+                            if ( offset == word->t.start + word->t.len - 1
+                                    && (word->flags & LTEXT_WORD_CAN_HYPH_BREAK_LINE_AFTER)
+                                    && !src->lang_cfg->hideHyphenationMark() ) {
+                                // if offset is the end of word, and this word has
+                                // been hyphenated, includes the hyphen width
+                                chw += font->getHyphenWidth();
+                                // We then should not account for the right side
+                                // bearing below
+                                hyphen_added = true;
                             }
-                            else {
-                                int chw = w[ offset - word->t.start ] - chx;
-                                bool hyphen_added = false;
-                                if ( offset == word->t.start + word->t.len - 1
-                                        && (word->flags & LTEXT_WORD_CAN_HYPH_BREAK_LINE_AFTER) ) {
-                                    // if offset is the end of word, and this word has
-                                    // been hyphenated, includes the hyphen width
-                                    chw += font->getHyphenWidth();
-                                    // We then should not account for the right side
-                                    // bearing below
-                                    hyphen_added = true;
-                                }
-                                rect.right = rect.left + chw;
-                                if ( !hyphen_added ) {
-                                    // Also remove our added letter spacing for justification
-                                    // from the right, to have cleaner highlights.
-                                    rect.right -= word->added_letter_spacing;
-                                }
-                                if (adjusted) {
-                                    // Extend left or right if this glyph overflows its
-                                    // origin/advance box (can happen with an italic font,
-                                    // or with a regular font on the right of the letter 'f'
-                                    // or on the left of the letter 'J').
-                                    // Only when negative (overflow) and not when positive
-                                    // (which are more frequent), mostly to keep some good
-                                    // looking rectangles on the sides when highlighting
-                                    // multiple lines.
-                                    rect.left += font->getLeftSideBearing(str[offset], true);
-                                    if ( !hyphen_added )
-                                        rect.right -= font->getRightSideBearing(str[offset], true);
-                                }
+                            rect.right = rect.left + chw;
+                            if ( !hyphen_added ) {
+                                // Also remove our added letter spacing for justification
+                                // from the right, to have cleaner highlights.
+                                rect.right -= word->added_letter_spacing;
+                            }
+                            if (adjusted) {
+                                // Extend left or right if this glyph overflows its
+                                // origin/advance box (can happen with an italic font,
+                                // or with a regular font on the right of the letter 'f'
+                                // or on the left of the letter 'J').
+                                // Only when negative (overflow) and not when positive
+                                // (which are more frequent), mostly to keep some good
+                                // looking rectangles on the sides when highlighting
+                                // multiple lines.
+                                rect.left += font->getLeftSideBearing(str[offset], true);
+                                if ( !hyphen_added )
+                                    rect.right -= font->getRightSideBearing(str[offset], true);
                             }
                             // Ensure we always return a non-zero width, even for zero-width
                             // chars or collapsed spaces (to avoid isEmpty() returning true
@@ -11502,10 +11692,15 @@ lString32 ldomXPointer::toStringV2()
             lString32 name = p->getNodeName();
             if ( !parent )
                 return "/" + name + path;
+            // The following "cosmetic" xpointer string tweak could be costly
+            // in some cases. Do it only when an older dom_version is requested
+            // (= previously opened books, as frontend may rely on raw string
+            // equality with saved annotations).
+            bool explicitFirstIndex = getDocument()->getDOMVersionRequested() >= 20260812;
             int count = 0;
             ldomNodeIdPredicate predicat(p->getNodeId());
             int index = getElementIndex(parent, p, predicat, count);
-            if ( count == 1 ) {
+            if ( !explicitFirstIndex && count == 1 ) {
                 // We're first, but see if we have following siblings with the
                 // same element name, so we can have "div[1]" instead of "div"
                 // when parent has more than one of it (as toStringV1 does).
@@ -11517,7 +11712,7 @@ lString32 ldomXPointer::toStringV2()
                     }
                 }
             }
-            if ( count>1 )
+            if ( explicitFirstIndex || count>1 )
                 path = cs32("/") + name + "[" + fmt::decimal(index) + "]" + path;
             else
                 path = cs32("/") + name + path;
@@ -11525,9 +11720,10 @@ lString32 ldomXPointer::toStringV2()
             // text
             if ( !parent )
                 return cs32("/text()") + path;
+            bool explicitFirstIndex = getDocument()->getDOMVersionRequested() >= 20260812;
             int count = 0;
             int index = getElementIndex(parent, p, isTextNode, count);
-            if ( count == 1 ) {
+            if ( !explicitFirstIndex && count == 1 ) {
                 // We're first, but see if we have following text siblings,
                 // so we can have "text()[1]" instead of "text()" when
                 // parent has more than one text node (as toStringV1 does).
@@ -11539,7 +11735,7 @@ lString32 ldomXPointer::toStringV2()
                     }
                 }
             }
-            if ( count>1 )
+            if ( explicitFirstIndex || count>1 )
                 path = cs32("/text()") + "[" + fmt::decimal(index) + "]" + path;
             else
                 path = "/text()" + path;
@@ -11580,6 +11776,275 @@ lString32 ldomXPointer::toStringV2AsIndexes()
         p = parent;
     }
     return path;
+}
+
+// EPUB CFI (Canonical Fragment Identifier)
+// https://w3c.github.io/epub-specs/epub33/epubcfi/
+//
+// A path of steps indexing an element's children: 2, 4, 6... for elements,
+// 1, 3, 5... for the text chunks between them (adjacent text nodes make a
+// single chunk; comments and PIs take no index). A location inside a chunk
+// is a ":charOffset" terminating step. Steps may carry a "[assertion]": we
+// only emit element ids.
+//
+// crengine merges all spine items into one DOM, each wrapped in a <DocFragment>
+// (standing for the <html> of a content document), and drops the package
+// document (OPF). We therefore assume the usual OPF layout to build the part
+// before the "!" indirection step: <spine> as 3rd element child of <package>
+// ("/6"), and the Nth <DocFragment> made from the Nth <itemref> ("/(2*(N+1))").
+
+// CFI offsets are offsets into DOM strings, which are UTF-16 encoded
+static int getCFITextLength( const lString32 & text )
+{
+    int length = 0;
+    for ( int i=0; i<text.length(); i++ )
+        length += text[i] > 0xFFFF ? 2 : 1; // non-BMP chars are a surrogate pair
+    return length;
+}
+
+// "^" escapes the characters that are special in a CFI
+static lString32 escapeCFIAssertion( const lString32 & value )
+{
+    lString32 escaped;
+    escaped.reserve(value.length());
+    for ( int i=0; i<value.length(); i++ ) {
+        lChar32 c = value[i];
+        if ( c=='^' || c=='[' || c==']' || c=='(' || c==')' || c==',' || c==';' || c=='=' )
+            escaped << '^';
+        escaped << c;
+    }
+    return escaped;
+}
+
+// Makes a "/index" step, with the element id as an assertion when it has one
+static lString32 getCFIElementStep( int index, ldomNode * node )
+{
+    lString32 step;
+    step << "/" << fmt::decimal(index);
+    if ( node->hasAttribute(attr_id) ) {
+        lString32 id = node->getAttributeValue(attr_id);
+        // ldomDocumentFragmentWriter prefixed it with "_doc_fragment_N_ " to keep
+        // ids unique across the merged sub-documents: recover the original.
+        if ( id.startsWith(U"_doc_fragment_") )
+            id = id.substr(id.pos(lString32(" ")) + 1);
+        if ( !id.empty() )
+            step << "[" << escapeCFIAssertion(id) << "]";
+    }
+    return step;
+}
+
+struct cfiChildScanState {
+    ldomNode * target;
+    int elementCount; // nb of element children before target
+    int textLength;   // length of the text chunk right before target
+    bool found;
+    cfiChildScanState( ldomNode * node ) : target(node), elementCount(0), textLength(0), found(false) { }
+};
+
+// Walks the children of parent (boxing elements being transparent, as they
+// don't exist in the source document) to index target as a CFI step.
+static void scanCFIChildren( ldomNode * parent, cfiChildScanState & scan )
+{
+    int count = parent->getChildCount();
+    for ( int i=0; i<count; i++ ) {
+        ldomNode * child = parent->getChildNode(i);
+        if ( child == scan.target ) {
+            scan.found = true;
+            return;
+        }
+        if ( child->isBoxingNode() ) { // autoBoxing, floatBox, inlineBox, tabularBox
+            scanCFIChildren(child, scan);
+            if ( scan.found )
+                return;
+        }
+        else if ( child->isBoxingNode(true) ) {
+            continue; // pseudoElem: generated content, not in the source document
+        }
+        else if ( child->isElement() ) {
+            scan.elementCount++;
+            scan.textLength = 0; // this element ends any preceding text chunk
+        }
+        else if ( child->isText() ) {
+            scan.textLength += getCFITextLength(child->getText());
+        }
+    }
+}
+
+// Builds the CFI steps for the pointed location, from the package document down
+// to the target. The indirection step ("!") is glued to the step it introduces,
+// as a path may neither start nor end on it.
+// Returns false if the location can't be expressed as a CFI.
+static bool getCFIPathSteps( const ldomXPointer & pointer, lString32Collection & steps )
+{
+    steps.clear();
+    if ( pointer.isNull() )
+        return false;
+    ldomNode * node = pointer.getNode();
+    int offset = pointer.getOffset();
+    ldomNode * p = node;
+    if ( node->isBoxingNode(true) ) { // (or pseudoElem)
+        // Get a node that exists in the source document (as toStringV2() does)
+        if ( offset >= 0 && offset < p->getChildCount() ) {
+            p = p->getChildNode(offset);
+            if ( p->isBoxingNode(true) ) {
+                p = p->getUnboxedFirstChild();
+                if ( !p )
+                    p = node->getUnboxedParent();
+            }
+        }
+        else {
+            p = node->getUnboxedParent();
+        }
+        offset = -1;
+    }
+    else if ( p->isElement() && offset >= 0 ) {
+        // An offset on an element indexes its children, which a CFI can't
+        // express: point at the start of that child instead.
+        ldomNode * child = offset < p->getChildCount() ? p->getChildNode(offset) : NULL;
+        while ( child && child->isBoxingNode(true) )
+            child = child->getUnboxedFirstChild();
+        if ( child ) {
+            p = child;
+            offset = p->isText() ? 0 : -1;
+        }
+        else { // no such child: point at the element
+            offset = -1;
+        }
+    }
+    if ( !p )
+        return false;
+
+    lString32Collection reversed; // steps are gathered from the target upwards
+    ldomNode * docFragment = NULL;
+    ldomNode * rootNode = node->getDocument()->getRootNode();
+    while ( p && p != rootNode ) {
+        if ( p->getNodeId() == el_DocFragment ) {
+            // The pointer targets a whole content document: point at its <body>
+            docFragment = p;
+            if ( reversed.length() == 0 ) {
+                ldomNode * body = NULL;
+                for ( int i=0; i<p->getChildCount() && !body; i++ ) {
+                    ldomNode * child = p->getChildNode(i);
+                    if ( child->isElement() && child->getNodeId() == el_body )
+                        body = child;
+                }
+                reversed.add( body ? getCFIElementStep(4, body) : cs32("/4") );
+            }
+            break;
+        }
+        ldomNode * parent = p->getParentNode();
+        while ( parent && isBoxingNode(parent) )
+            parent = parent->getParentNode();
+        if ( !parent )
+            break;
+        if ( parent->getNodeId() == el_DocFragment ) {
+            // Only <body> has a counterpart in the source document (the other
+            // possible child, <stylesheet>, is a crengine internal element).
+            if ( p->getNodeId() != el_body )
+                return false;
+            reversed.add( getCFIElementStep(4, p) );
+            docFragment = parent;
+            break;
+        }
+        if ( parent == rootNode )
+            break; // root element: makes no CFI step
+        cfiChildScanState scan(p);
+        scanCFIChildren(parent, scan);
+        if ( !scan.found )
+            return false;
+        if ( p->isElement() ) {
+            reversed.add( getCFIElementStep(2*(scan.elementCount+1), p) );
+        }
+        else { // text node, which can only be the node we started from
+            lString32 step;
+            step << "/" << fmt::decimal(2*scan.elementCount + 1);
+            if ( offset >= 0 ) {
+                // Offsets are relative to the whole text chunk
+                lString32 text = p->getText();
+                int o = offset <= text.length() ? offset : text.length();
+                step << ":" << fmt::decimal(scan.textLength + getCFITextLength(text.substr(0, o)));
+            }
+            reversed.add( step );
+        }
+        p = parent;
+    }
+
+    if ( docFragment ) {
+        // Index of the <itemref> in the spine this <DocFragment> was made from
+        int index = 0;
+        ldomNode * parent = docFragment->getParentNode();
+        if ( parent ) {
+            for ( int i=0; i<parent->getChildCount(); i++ ) {
+                ldomNode * sibling = parent->getChildNode(i);
+                if ( sibling == docFragment )
+                    break;
+                if ( sibling->getNodeId() == el_DocFragment )
+                    index++;
+            }
+        }
+
+        // because the OPF DOM is discarded we derive the cfi root by convention
+        steps.add( cs32("/6") );
+        steps.add( cs32("/") + fmt::decimal(2*(index+1)) );
+        // The <body> step, gathered last, is the one reached through the indirection
+        reversed[reversed.length()-1] = cs32("!") + reversed[reversed.length()-1];
+    }
+    for ( int i=reversed.length()-1; i>=0; i-- )
+        steps.add( reversed[i] );
+    return steps.length() > 0;
+}
+
+lString32 ldomEPubCFI::toString()
+{
+    lString32Collection steps;
+    if ( !getCFIPathSteps(_pointer, steps) )
+        return lString32::empty_str;
+    lString32 cfi;
+    for ( int i=0; i<steps.length(); i++ )
+        cfi << steps[i];
+    return cs32("epubcfi(") + cfi + ")";
+}
+
+lString32 ldomEPubCFI::toRangeString( const ldomXPointer & to )
+{
+    if ( _pointer.isNull() || to.isNull() )
+        return lString32::empty_str;
+    if ( _pointer.getNode()->getDocument() != to.getNode()->getDocument() )
+        return lString32::empty_str;
+    // A range is expressed in document order
+    ldomXPointer start = _pointer;
+    ldomXPointer end = to;
+    if ( ldomXPointerEx(start).compare( ldomXPointerEx(end) ) > 0 ) {
+        start = to;
+        end = _pointer;
+    }
+    lString32Collection startSteps;
+    lString32Collection endSteps;
+    if ( !getCFIPathSteps(start, startSteps) || !getCFIPathSteps(end, endSteps) )
+        return lString32::empty_str;
+
+    // The parent path takes the deepest common path. It must not be empty, and
+    // neither may the end subpath; the start subpath may, when the end location
+    // lies within the subtree rooted at the start location.
+    int limit = endSteps.length() - 1;
+    if ( limit > startSteps.length() )
+        limit = startSteps.length();
+    int common = 0;
+    while ( common < limit && startSteps[common] == endSteps[common] )
+        common++;
+    if ( common == 0 )
+        return lString32::empty_str; // no common parent path: no range
+
+    lString32 cfi;
+    for ( int i=0; i<common; i++ )
+        cfi << startSteps[i];
+    cfi << ",";
+    for ( int i=common; i<startSteps.length(); i++ )
+        cfi << startSteps[i];
+    cfi << ",";
+    for ( int i=common; i<endSteps.length(); i++ )
+        cfi << endSteps[i];
+    return cs32("epubcfi(") + cfi + ")";
 }
 
 #if BUILD_LITE!=1
@@ -11889,6 +12354,17 @@ void ldomXPointerEx::initIndex()
     for ( int i=0; i<_level; i++ ) {
         _indexes[ i ] = m[ _level - i - 1 ];
     }
+}
+
+bool ldomXPointerEx::isPathPrefixOf( const ldomXPointerEx & v ) const
+{
+    if ( _level > v._level )
+        return false;
+    for ( int i=0; i<_level; i++ ) {
+        if ( _indexes[i] != v._indexes[i] )
+            return false;
+    }
+    return true;
 }
 
 /// move to sibling #
@@ -12267,7 +12743,7 @@ void ldomXRangeList::split( ldomXRange * r )
 
 #if BUILD_LITE!=1
 
-bool ldomDocument::findText( lString32 pattern, bool caseInsensitive, bool reverse, int minY, int maxY, LVArray<ldomWord> & words, int maxCount, int maxHeight, int maxHeightCheckStartY, bool patternIsRegex )
+bool ldomDocument::findText( lString32 pattern, bool caseInsensitive, bool reverse, int minY, int maxY, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool patternIsRegex, lUInt32 searchFlags )
 {
     if ( minY<0 )
         minY = 0;
@@ -12335,7 +12811,7 @@ bool ldomDocument::findText( lString32 pattern, bool caseInsensitive, bool rever
         CRLog::debug("No text found: Range is empty");
         return false;
     }
-    return range.findText( pattern, caseInsensitive, reverse, words, maxCount, maxHeight, maxHeightCheckStartY, false, patternIsRegex );
+    return range.findText( pattern, caseInsensitive, reverse, ranges, maxCount, maxHeight, maxHeightCheckStartY, false, patternIsRegex, searchFlags );
 }
 
 #if USE_SRELL_REGEX ==1
@@ -12706,10 +13182,674 @@ static bool findTextRev( const lString32 & str, int & pos, int & endpos, const l
     return false;
 }
 
-/// searches for specified text inside range
-bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse, LVArray<ldomWord> & words, int maxCount, int maxHeight, int maxHeightCheckStartY, bool checkMaxFromStart, bool patternIsRegex )
+inline bool IsWordBoundary( lChar32 ch );
+
+// findTextEnhanced() helpers
+static inline bool isSearchSpaceFoldChar(lChar32 ch)
 {
-    if ( caseInsensitive ) {
+    switch (ch) {
+        case 0x0009: // CHARACTER TABULATION
+        case 0x0020: // SPACE
+        case 0x00A0: // NO-BREAK SPACE
+        case 0x1680: // OGHAM SPACE MARK
+        case 0x2000: // EN QUAD
+        case 0x2001: // EM QUAD
+        case 0x2002: // EN SPACE
+        case 0x2003: // EM SPACE
+        case 0x2004: // THREE-PER-EM SPACE
+        case 0x2005: // FOUR-PER-EM SPACE
+        case 0x2006: // SIX-PER-EM SPACE
+        case 0x2007: // FIGURE SPACE
+        case 0x2008: // PUNCTUATION SPACE
+        case 0x2009: // THIN SPACE
+        case 0x200A: // HAIR SPACE
+        case 0x202F: // NARROW NO-BREAK SPACE
+        case 0x205F: // MEDIUM MATHEMATICAL SPACE
+        case 0x3000: // IDEOGRAPHIC SPACE
+            return true;
+    }
+    return false;
+}
+
+static inline bool isSearchApostropheFoldChar(lChar32 ch)
+{
+    switch (ch) {
+        case 0x0027: // APOSTROPHE
+        case 0x02BC: // MODIFIER LETTER APOSTROPHE
+        case 0x055A: // ARMENIAN APOSTROPHE
+        case 0x05F3: // HEBREW PUNCTUATION GERESH
+        case 0x2018: // LEFT SINGLE QUOTATION MARK
+        case 0x2019: // RIGHT SINGLE QUOTATION MARK
+        case 0xFF07: // FULLWIDTH APOSTROPHE
+            return true;
+    }
+    return false;
+}
+
+static inline bool isSearchHyphenFoldChar(lChar32 ch)
+{
+    if (ch == 0x2212) // MINUS SIGN
+        return true;
+#if USE_UTF8PROC == 1
+    return utf8proc_category((utf8proc_int32_t)ch) == UTF8PROC_CATEGORY_PD;
+#else
+    switch (ch) {
+        case 0x002D: // HYPHEN-MINUS
+        case 0x058A: // ARMENIAN HYPHEN
+        case 0x05BE: // HEBREW PUNCTUATION MAQAF
+        case 0x1400: // CANADIAN SYLLABICS HYPHEN
+        case 0x1806: // MONGOLIAN TODO SOFT HYPHEN
+        case 0x2010: // HYPHEN
+        case 0x2011: // NON-BREAKING HYPHEN
+        case 0x2012: // FIGURE DASH
+        case 0x2013: // EN DASH
+        case 0x2014: // EM DASH
+        case 0x2015: // HORIZONTAL BAR
+        case 0x2E17: // DOUBLE OBLIQUE HYPHEN
+        case 0x2E1A: // HYPHEN WITH DIAERESIS
+        case 0x2E3A: // TWO-EM DASH
+        case 0x2E3B: // THREE-EM DASH
+        case 0x2E40: // DOUBLE HYPHEN
+        case 0x2E5D: // OBLIQUE HYPHEN
+        case 0x301C: // WAVE DASH
+        case 0x3030: // WAVY DASH
+        case 0x30A0: // KATAKANA-HIRAGANA DOUBLE HYPHEN
+        case 0xFE31: // PRESENTATION FORM FOR VERTICAL EM DASH
+        case 0xFE32: // PRESENTATION FORM FOR VERTICAL EN DASH
+        case 0xFE58: // SMALL EM DASH
+        case 0xFE63: // SMALL HYPHEN-MINUS
+        case 0xFF0D: // FULLWIDTH HYPHEN-MINUS
+            return true;
+    }
+    return false;
+#endif
+}
+
+static inline bool isSearchIgnorableFormatControlChar(lChar32 ch)
+{
+    switch (ch) {
+        case 0x061C: // ARABIC LETTER MARK
+        case 0x0640: // ARABIC TATWEEL
+        case 0x1806: // MONGOLIAN TODO SOFT HYPHEN
+        case 0x200B: // ZERO WIDTH SPACE
+        case 0x200C: // ZERO WIDTH NON-JOINER
+        case 0x200D: // ZERO WIDTH JOINER
+        case 0x200E: // LEFT-TO-RIGHT MARK
+        case 0x200F: // RIGHT-TO-LEFT MARK
+        case 0x202A: // LEFT-TO-RIGHT EMBEDDING
+        case 0x202B: // RIGHT-TO-LEFT EMBEDDING
+        case 0x202C: // POP DIRECTIONAL FORMATTING
+        case 0x202D: // LEFT-TO-RIGHT OVERRIDE
+        case 0x202E: // RIGHT-TO-LEFT OVERRIDE
+        case 0x2060: // WORD JOINER
+        case 0x2066: // LEFT-TO-RIGHT ISOLATE
+        case 0x2067: // RIGHT-TO-LEFT ISOLATE
+        case 0x2068: // FIRST STRONG ISOLATE
+        case 0x2069: // POP DIRECTIONAL ISOLATE
+        case 0xFEFF: // ZERO WIDTH NO-BREAK SPACE
+            return true;
+    }
+    return false;
+}
+
+static inline lChar32 foldFindTextChar(lChar32 ch, lUInt32 searchFlags)
+{
+    // Handle explicit punctuation/space folds and optional format/control chars.
+    // These have a narrower notion of equivalence than a general Unicode normalizer.
+    // (We intentionally fold only a small, explicit set of characters that are common
+    // in book text search and cheap to map back to original DOM offsets. Web browsers
+    // often go further thanks to larger search buffers or ICU-powered matchers)
+    //
+    // Also note that punctuation folding is not Unicode canonical normalization:
+    // canonical equivalence is about different encodings of the same text
+    // (for example precomposed U+00E9 "é" versus "e" + COMBINING ACUTE ACCENT).
+    // That work, when enabled with its own flag, happens in the decomposition
+    // helpers below; keep this helper limited to one-codepoint folds.
+    //
+    // Soft hyphen stays unconditionally ignored for historical search behavior.
+    // IGNORE_FORMAT_CONTROL_CHARS extends that idea to other discretionary format
+    // characters (tatweel, zero-width spaces/word joiners, BiDi controls). This
+    // also includes ZWNJ/ZWJ, which is intentionally more aggressive and may hide
+    // orthographic distinctions in some scripts.
+    if (ch == UNICODE_SOFT_HYPHEN_CODE)
+        return 0;
+    if ((searchFlags & LDOM_FIND_TEXT_IGNORE_FORMAT_CONTROL_CHARS)
+            && isSearchIgnorableFormatControlChar(ch))
+        return 0;
+    if ((searchFlags & (LDOM_FIND_TEXT_FOLD_SPACES | LDOM_FIND_TEXT_COLLAPSE_CONSECUTIVE_SPACES)) && isSearchSpaceFoldChar(ch))
+        return U' ';
+    if ((searchFlags & LDOM_FIND_TEXT_FOLD_APOSTROPHES) && isSearchApostropheFoldChar(ch))
+        return U'\'';
+    if ((searchFlags & LDOM_FIND_TEXT_FOLD_HYPHENS) && isSearchHyphenFoldChar(ch))
+        return U'-';
+    return ch;
+}
+
+static inline int getFindTextCombiningClass(lChar32 ch)
+{
+#if USE_UTF8PROC == 1
+    const utf8proc_property_t * prop = utf8proc_get_property(ch);
+    return prop ? prop->combining_class : 0;
+#else
+    (void)ch;
+    return 0;
+#endif
+}
+
+static inline bool isFindTextDiacriticMark(lChar32 ch)
+{
+#if USE_UTF8PROC == 1
+    utf8proc_category_t category = utf8proc_category((utf8proc_int32_t)ch);
+    return category == UTF8PROC_CATEGORY_MN
+        || category == UTF8PROC_CATEGORY_MC
+        || category == UTF8PROC_CATEGORY_ME;
+#else
+    (void)ch;
+    return false;
+#endif
+}
+
+// Current worst-case compatibility decomposition with utf8proc is U+FDFA,
+// which expands to 18 codepoints. Keep enough room for the full expanded form
+// so normalization does not silently fall back to the original character.
+static const int FIND_TEXT_MAX_DECOMPOSED_CODEPOINTS = 18;
+
+static int decomposeFindTextChar(lChar32 ch, lUInt32 searchFlags, lChar32 * decomposed, int capacity)
+{
+#if USE_UTF8PROC == 1
+    utf8proc_int32_t codepoints[FIND_TEXT_MAX_DECOMPOSED_CODEPOINTS];
+    utf8proc_option_t options = UTF8PROC_DECOMPOSE;
+    if ((searchFlags & LDOM_FIND_TEXT_NORMALIZE_COMPATIBILITY) != 0)
+        options = (utf8proc_option_t)(options | UTF8PROC_COMPAT);
+    utf8proc_ssize_t count = utf8proc_decompose_char((utf8proc_int32_t)ch, codepoints,
+            FIND_TEXT_MAX_DECOMPOSED_CODEPOINTS, options, NULL);
+    if (count > 0 && count <= capacity) {
+        for (int i = 0; i < count; i++)
+            decomposed[i] = (lChar32)codepoints[i];
+        return (int)count;
+    }
+#else
+    (void)searchFlags;
+#endif
+    decomposed[0] = ch;
+    return 1;
+}
+
+// Enhanced search works on a transient per-block buffer rather than matching
+// directly on DOM text nodes. These tiny structs keep the transformed search
+// text tied back to original node/offset pairs so a match can still become a
+// precise ldomXRange afterwards.
+struct EnhancedSearchCharOrigin {
+    ldomNode * node;
+    int offset;
+
+    EnhancedSearchCharOrigin()
+        : node(NULL), offset(0) {}
+    EnhancedSearchCharOrigin(ldomNode * node_, int offset_)
+        : node(node_), offset(offset_) {}
+};
+
+// One normalized search unit waiting to be flushed to the folded buffer.
+// When canonical/compatibility normalization is enabled, one source codepoint
+// may become multiple output codepoints, and combining marks may need to be
+// reordered before they are appended to the searchable text buffer.
+struct EnhancedSearchCanonicalUnit {
+    lChar32 ch;
+    EnhancedSearchCharOrigin origin;
+    int combiningClass;
+
+    EnhancedSearchCanonicalUnit()
+        : ch(0), origin(), combiningClass(0) {}
+    EnhancedSearchCanonicalUnit(lChar32 ch_, const EnhancedSearchCharOrigin & origin_, int combiningClass_)
+        : ch(ch_), origin(origin_), combiningClass(combiningClass_) {}
+};
+
+// Folded text for one rendered block, plus enough bookkeeping to map match
+// indices in that folded text back to DOM node/offset pairs.
+struct EnhancedSearchBlockBuffer {
+    lString32 text;
+    LVArray<EnhancedSearchCharOrigin> origins;
+    ldomXPointerEx firstNode;
+    ldomXPointerEx lastNode;
+    bool hasNodes;
+    LVArray<EnhancedSearchCanonicalUnit> pendingCanonicalUnits;
+
+    EnhancedSearchBlockBuffer()
+        : hasNodes(false) {}
+
+    void clear() {
+        text.clear();
+        origins.clear();
+        firstNode.clear();
+        lastNode.clear();
+        hasNodes = false;
+        pendingCanonicalUnits.clear();
+    }
+};
+
+static void appendFindTextOutputChar(lChar32 ch, const EnhancedSearchCharOrigin & origin, lUInt32 searchFlags, lString32 & output, LVArray<EnhancedSearchCharOrigin> * origins)
+{
+    // Collapse runs of spaces in the folded output when requested.
+    if ((searchFlags & LDOM_FIND_TEXT_COLLAPSE_CONSECUTIVE_SPACES)
+            && ch == U' '
+            && !output.empty()
+            && output[output.length() - 1] == U' ')
+        return;
+    output += ch;
+    if (origins)
+        origins->add(origin);
+}
+
+// Canonical equivalence is about Unicode strings that should compare equal
+// after canonical normalization, such as precomposed U+00E9 "é" and the
+// decomposed sequence "e" + COMBINING ACUTE ACCENT. We decompose each source
+// codepoint, then order the following combining marks by canonical combining
+// class so canonically equivalent sequences build the same search buffer.
+//
+// Doing this on a small pending segment keeps every normalized output unit tied
+// back to its original DOM node/offset. Browser find-in-page implementations
+// often work on larger flattened buffers and can postpone that mapping problem;
+// here we keep it explicit so one match can still become a precise ldomXRange.
+//
+// Compatibility normalization is a broader, more permissive decomposition layer:
+// it also accepts matches like ligatures or fullwidth forms. Ignore-diacritics
+// is intentionally separate because it drops mark characters after
+// decomposition, while canonical/compatibility normalization keep them
+// significant.
+static void sortFindTextCanonicalUnits(LVArray<EnhancedSearchCanonicalUnit> & units, int start)
+{
+    for (int i = start + 1; i < units.length(); i++) {
+        EnhancedSearchCanonicalUnit current = units[i];
+        int j = i - 1;
+        while (j >= start && units[j].combiningClass > current.combiningClass) {
+            units[j + 1] = units[j];
+            j--;
+        }
+        units[j + 1] = current;
+    }
+}
+
+static void flushFindTextCanonicalUnits(LVArray<EnhancedSearchCanonicalUnit> & units, lUInt32 searchFlags, lString32 & output, LVArray<EnhancedSearchCharOrigin> * origins)
+{
+    if (units.empty())
+        return;
+    int markStart = units[0].combiningClass == 0 ? 1 : 0;
+    sortFindTextCanonicalUnits(units, markStart);
+    for (int i = 0; i < units.length(); i++)
+        appendFindTextOutputChar(units[i].ch, units[i].origin, searchFlags, output, origins);
+    units.clear();
+}
+
+class FindTextFoldContext {
+private:
+    bool _caseInsensitive;
+    lUInt32 _searchFlags;
+    bool _decompose;
+    bool _ignoreDiacritics;
+    bool _reorderCanonicalUnits;
+public:
+    FindTextFoldContext(bool caseInsensitive, lUInt32 searchFlags)
+        : _caseInsensitive(caseInsensitive),
+          _searchFlags(searchFlags),
+          _decompose((searchFlags & (LDOM_FIND_TEXT_NORMALIZE_CANONICAL | LDOM_FIND_TEXT_NORMALIZE_COMPATIBILITY | LDOM_FIND_TEXT_IGNORE_DIACRITICS)) != 0),
+          _ignoreDiacritics((searchFlags & LDOM_FIND_TEXT_IGNORE_DIACRITICS) != 0),
+          // Decomposition may emit multiple starter/base codepoints (for example
+          // ligatures or Hangul Jamo), but canonical reordering only affects the
+          // following combining marks, never the starter/base characters.
+          // So, we don't need _reorderCanonicalUnits when ignoring diacritics.
+          _reorderCanonicalUnits((searchFlags & (LDOM_FIND_TEXT_NORMALIZE_CANONICAL | LDOM_FIND_TEXT_NORMALIZE_COMPATIBILITY)) != 0
+                  && (searchFlags & LDOM_FIND_TEXT_IGNORE_DIACRITICS) == 0) {}
+
+    // Apply the enabled search transforms for one source codepoint and append
+    // the resulting searchable units either directly to the folded buffer or
+    // temporarily to pendingCanonicalUnits when canonical reordering is needed.
+    // 'origin' is the DOM/pattern location of that one input codepoint; 'origins'
+    // is the parallel array for the whole folded output buffer, with one entry
+    // per emitted output codepoint. One input codepoint may emit 0, 1 or many
+    // output codepoints after folding/decomposition, all inheriting that origin.
+    void appendSourceChar(lChar32 sourceChar, const EnhancedSearchCharOrigin & origin, lString32 & output,
+            LVArray<EnhancedSearchCharOrigin> * origins, LVArray<EnhancedSearchCanonicalUnit> & pendingCanonicalUnits) const
+    {
+        lChar32 decomposed[FIND_TEXT_MAX_DECOMPOSED_CODEPOINTS];
+        int count;
+        if ( _decompose ) {
+            count = decomposeFindTextChar(sourceChar, _searchFlags, decomposed, FIND_TEXT_MAX_DECOMPOSED_CODEPOINTS);
+        }
+        else {
+            decomposed[0] = sourceChar;
+            count = 1;
+        }
+        for (int i = 0; i < count; i++) {
+            lChar32 ch = decomposed[i];
+            if (_caseInsensitive)
+                lStr_lowercase(&ch, 1);
+            ch = foldFindTextChar(ch, _searchFlags); // explicit space/apostrophe/hyphen 1->1 folding
+            if (ch == 0) // soft-hyphens
+                continue;
+            if (_ignoreDiacritics && isFindTextDiacriticMark(ch))
+                continue;
+            if (_reorderCanonicalUnits) {
+                int combiningClass = getFindTextCombiningClass(ch);
+                if (combiningClass == 0 && !pendingCanonicalUnits.empty()) {
+                    // A new starter/base char ends the previous canonical segment:
+                    // reorder its pending combining marks and flush that segment.
+                    flushFindTextCanonicalUnits(pendingCanonicalUnits, _searchFlags, output, origins);
+                }
+                pendingCanonicalUnits.add(EnhancedSearchCanonicalUnit(ch, origin, combiningClass));
+            }
+            else { // no reordering needed, append as they come
+                appendFindTextOutputChar(ch, origin, _searchFlags, output, origins);
+            }
+        }
+    }
+
+};
+
+static lString32 buildFoldedFindTextPattern(const lString32 & pattern, bool caseInsensitive, lUInt32 searchFlags)
+{
+    lString32 folded;
+    folded.reserve(pattern.length());
+    FindTextFoldContext foldContext(caseInsensitive, searchFlags);
+    LVArray<EnhancedSearchCanonicalUnit> pendingCanonicalUnits;
+    for (int i = 0; i < pattern.length(); i++) {
+        // Pattern folding needs the same text transform pipeline, but not the
+        // DOM back-mapping array used for document text, so origins is NULL.
+        EnhancedSearchCharOrigin origin(NULL, i);
+        foldContext.appendSourceChar(pattern[i], origin, folded, NULL, pendingCanonicalUnits);
+    }
+    // appendSourceChar() only queues canonical units when reordering is actually
+    // enabled, so this unconditional flush is just a final no-op otherwise.
+    flushFindTextCanonicalUnits(pendingCanonicalUnits, searchFlags, folded, NULL);
+    return folded;
+}
+
+static void appendFoldedNodeTextToSearchBuffer(ldomNode * node, int from, int to, bool caseInsensitive, lUInt32 searchFlags, EnhancedSearchBlockBuffer & buffer)
+{
+    lString32 text = node->getText();
+    FindTextFoldContext foldContext(caseInsensitive, searchFlags);
+    if (from < 0)
+        from = 0;
+    if (to > text.length())
+        to = text.length();
+    for (int i = from; i < to; i++) {
+        EnhancedSearchCharOrigin origin(node, i);
+        foldContext.appendSourceChar(text[i], origin, buffer.text, &buffer.origins, buffer.pendingCanonicalUnits);
+    }
+}
+
+static void appendFindTextMatchRange(const EnhancedSearchBlockBuffer & buffer, int start, int end, ldomXRangeList & ranges)
+{
+    if (start < 0 || end > buffer.origins.length() || start >= end)
+        return;
+    // The folded buffer may cover multiple text nodes, but a search result is one
+    // logical DOM range delimited by the first and last character that survived
+    // folding and took part in the match.
+    EnhancedSearchCharOrigin first = buffer.origins[start];
+    EnhancedSearchCharOrigin last = buffer.origins[end - 1];
+    ranges.add(new ldomXRange(ldomXPointer(first.node, first.offset), ldomXPointer(last.node, last.offset + 1), 1) );
+}
+
+static bool buildForwardEnhancedSearchBlock(const ldomXPointerEx & start, const ldomXPointerEx & rangeEnd, bool caseInsensitive, lUInt32 searchFlags, EnhancedSearchBlockBuffer & buffer)
+{
+    buffer.clear();
+    if (start.isNull() || !start.isText())
+        return false;
+
+    ldomXPointerEx pos(start);
+    ldomNode * block = pos.getThisBlockNode();
+    bool allowAcrossTextNodes = (searchFlags & LDOM_FIND_TEXT_MATCH_ACROSS_TEXT_NODES) != 0;
+    bool firstNode = true;
+    // Buffer only the current rendered block. Even when callers search the whole
+    // document (minY=maxY=-1 in ldomDocument::findText()), the enhanced path walks
+    // block by block: it never concatenates the full book into one giant buffer.
+    while (!pos.isNull() && pos.isText() && pos.getThisBlockNode() == block) {
+        if (pos.compare(rangeEnd) > 0 && pos.getNode() != rangeEnd.getNode())
+            break;
+        if (!buffer.hasNodes)
+            buffer.firstNode = pos;
+        buffer.lastNode = pos;
+        buffer.hasNodes = true;
+        int from = firstNode ? start.getOffset() : 0;
+        int to = pos.getNode() == rangeEnd.getNode() ? rangeEnd.getOffset() : pos.getNode()->getText().length();
+        appendFoldedNodeTextToSearchBuffer(pos.getNode(), from, to, caseInsensitive, searchFlags, buffer);
+        firstNode = false;
+        if (pos.getNode() == rangeEnd.getNode())
+            break;
+        if (!allowAcrossTextNodes)
+            break;
+        ldomXPointerEx next(pos);
+        if (!next.nextVisibleText(true))
+            break;
+        pos = next;
+    }
+    flushFindTextCanonicalUnits(buffer.pendingCanonicalUnits, searchFlags, buffer.text, &buffer.origins);
+    return buffer.hasNodes;
+}
+
+static bool buildReverseEnhancedSearchBlock(const ldomXPointerEx & end, const ldomXPointerEx & rangeStart, bool caseInsensitive, lUInt32 searchFlags, EnhancedSearchBlockBuffer & buffer)
+{
+    buffer.clear();
+    if (end.isNull() || !end.isText())
+        return false;
+
+    ldomXPointerEx first(end);
+    ldomXPointerEx endBlockPos(end);
+    ldomNode * block = endBlockPos.getThisBlockNode();
+    if ((searchFlags & LDOM_FIND_TEXT_MATCH_ACROSS_TEXT_NODES) != 0) {
+        // Reverse search needs the same block-sized folded buffer as forward search,
+        // but it starts from the block tail and first rewinds to the earliest visible
+        // text node in that block that still belongs to the caller-provided range.
+        while (true) {
+            ldomXPointerEx prev(first);
+            if (!prev.prevVisibleText(true))
+                break;
+            if (prev.getThisBlockNode() != block)
+                break;
+            if (prev.getNode() == rangeStart.getNode()) {
+                first = prev;
+                break;
+            }
+            if (prev.compare(rangeStart) < 0)
+                break;
+            first = prev;
+        }
+    }
+
+    ldomXPointerEx pos(first);
+    bool firstNode = true;
+    while (!pos.isNull() && pos.isText() && pos.getThisBlockNode() == block) {
+        if (!buffer.hasNodes)
+            buffer.firstNode = pos;
+        buffer.lastNode = pos;
+        buffer.hasNodes = true;
+        int from = firstNode && pos.getNode() == rangeStart.getNode() ? rangeStart.getOffset() : 0;
+        int to = pos.getNode() == end.getNode() ? end.getOffset() : pos.getNode()->getText().length();
+        appendFoldedNodeTextToSearchBuffer(pos.getNode(), from, to, caseInsensitive, searchFlags, buffer);
+        firstNode = false;
+        if (pos.getNode() == end.getNode())
+            break;
+        if (!pos.nextVisibleText(true))
+            break;
+    }
+    flushFindTextCanonicalUnits(buffer.pendingCanonicalUnits, searchFlags, buffer.text, &buffer.origins);
+    return buffer.hasNodes;
+}
+
+static bool findTextEnhanced(const lString32 & pattern, bool caseInsensitive, bool reverse, ldomXPointerEx & start, ldomXPointerEx & end, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool checkMaxFromStart, bool patternIsRegex, lUInt32 searchFlags)
+{
+    ranges.clear();
+    if (pattern.empty())
+        return false;
+    bool wholeWordsOnly = (searchFlags & LDOM_FIND_TEXT_MATCH_WHOLE_WORDS) != 0;
+
+    if (reverse) {
+        if (!end.isText()) {
+            end.prevVisibleText();
+            lString32 txt = end.getNode()->getText();
+            end.setOffset(txt.length());
+        }
+        int firstFoundTextY = -1;
+        while (!start.isNull() && !end.isNull() && start.compare(end) <= 0) {
+            if (firstFoundTextY != -1 && maxHeight > 0) {
+                ldomXPointer p(end.getNode(), end.getOffset());
+                int currentTextY = p.toPoint().y;
+                if (currentTextY < firstFoundTextY - maxHeight)
+                    return ranges.length() > 0;
+            }
+
+            EnhancedSearchBlockBuffer block;
+            if (!buildReverseEnhancedSearchBlock(end, start, caseInsensitive, searchFlags, block))
+                break;
+
+            if (!block.text.empty()) {
+                int offs = block.text.length();
+                int endpos;
+                while (::findTextRev(block.text, offs, endpos, pattern, patternIsRegex)) {
+                    if (wholeWordsOnly) {
+                        // We reuse the existing word-boundary helpers so whole-word search
+                        // stays consistent with word navigation; but unlike then, we treat
+                        // hyphens as boundaries so "operate" can match in "co-operate".
+                        bool leftBoundary = offs <= 0
+                                            || IsWordBoundary(block.text[offs - 1])
+                                            || (lGetCharProps(block.text[offs - 1]) & CH_PROP_HYPHEN) != 0;
+                        bool rightBoundary = endpos >= block.text.length()
+                                            || IsWordBoundary(block.text[endpos])
+                                            || (lGetCharProps(block.text[endpos]) & CH_PROP_HYPHEN) != 0;
+                        if (!leftBoundary || !rightBoundary) {
+                            offs--;
+                            continue;
+                        }
+                    }
+                    appendFindTextMatchRange(block, offs, endpos, ranges);
+                    if (firstFoundTextY == -1 && maxHeight > 0 && ranges.length() > 0) {
+                        ldomXRange * firstRange = ranges[ranges.length() - 1];
+                        ldomXPointer p(firstRange->getStart().getNode(), firstRange->getStart().getOffset());
+                        int currentTextY = p.toPoint().y;
+                        if (maxHeightCheckStartY == -1 || currentTextY <= maxHeightCheckStartY)
+                            firstFoundTextY = currentTextY;
+                    }
+                    offs--;
+                    if (ranges.length() >= maxCount)
+                        return true;
+                }
+            }
+
+            end = block.firstNode;
+            if (!end.prevVisibleText())
+                break;
+            lString32 txt = end.getNode()->getText();
+            end.setOffset(txt.length());
+        }
+    } else {
+        if (!start.isText())
+            start.nextVisibleText();
+        int firstFoundTextY = -1;
+        if (checkMaxFromStart) {
+            ldomXPointer p(start.getNode(), start.getOffset());
+            firstFoundTextY = p.toPoint().y;
+        }
+        while (!start.isNull() && !end.isNull() && start.compare(end) <= 0) {
+            if (firstFoundTextY != -1 && maxHeight > 0) {
+                ldomXPointer p(start.getNode(), start.getOffset());
+                int currentTextY = p.toPoint().y;
+                if ((checkMaxFromStart && currentTextY >= firstFoundTextY + maxHeight) ||
+                        currentTextY > firstFoundTextY + maxHeight)
+                    return ranges.length() > 0;
+            }
+
+            // We work block by block: build a searchable buffer for the current
+            // rendered block, pre-processed according to searchFlags, then run
+            // the existing matcher on that buffer. For plain search, pattern has
+            // already been pre-processed the same way and it will be a plain exact
+            // string search (::findText() below); for regex search, the buffer
+            // stays raw apart from cross-text-node concatenation.
+            EnhancedSearchBlockBuffer block;
+            if (!buildForwardEnhancedSearchBlock(start, end, caseInsensitive, searchFlags, block))
+                break;
+
+            if (!block.text.empty()) {
+                int offs = 0;
+                int endpos;
+                while (::findText(block.text, offs, endpos, pattern, patternIsRegex)) {
+                    if (wholeWordsOnly) {
+                        // We reuse the existing word-boundary helpers so whole-word search
+                        // stays consistent with word navigation; but unlike them, we treat
+                        // hyphens as boundaries so "operate" can match in "co-operate".
+                        bool leftBoundary = offs <= 0
+                                            || IsWordBoundary(block.text[offs - 1])
+                                            || (lGetCharProps(block.text[offs - 1]) & CH_PROP_HYPHEN) != 0;
+                        bool rightBoundary = endpos >= block.text.length()
+                                            || IsWordBoundary(block.text[endpos])
+                                            || (lGetCharProps(block.text[endpos]) & CH_PROP_HYPHEN) != 0;
+                        if (!leftBoundary || !rightBoundary) {
+                            offs++;
+                            continue;
+                        }
+                    }
+                    // Convert match indices in the transient block buffer back to
+                    // a DOM range using the per-codepoint origin mapping.
+                    appendFindTextMatchRange(block, offs, endpos, ranges);
+                    if (firstFoundTextY == -1 && maxHeight > 0 && ranges.length() > 0) {
+                        ldomXRange * firstRange = ranges[ranges.length() - 1];
+                        ldomXPointer p(firstRange->getStart().getNode(), firstRange->getStart().getOffset());
+                        int currentTextY = p.toPoint().y;
+                        if (checkMaxFromStart) {
+                            if (currentTextY >= firstFoundTextY + maxHeight)
+                                return ranges.length() > 0;
+                        } else if (maxHeightCheckStartY == -1 || currentTextY >= maxHeightCheckStartY) {
+                            firstFoundTextY = currentTextY;
+                        }
+                    }
+                    offs++;
+                    if (ranges.length() >= maxCount)
+                        return true;
+                }
+            }
+
+            start = block.lastNode;
+            if (!start.nextVisibleText())
+                break;
+        }
+    }
+    return ranges.length() > 0;
+}
+// findTextEnhanced() helpers end
+
+/// searches for specified text inside range
+bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool checkMaxFromStart, bool patternIsRegex, lUInt32 searchFlags )
+{
+    #if USE_UTF8PROC != 1
+        // In non-utf8proc builds, some flags can't be used: strip them out.
+        searchFlags &= ~(LDOM_FIND_TEXT_NORMALIZE_CANONICAL | LDOM_FIND_TEXT_NORMALIZE_COMPATIBILITY | LDOM_FIND_TEXT_IGNORE_DIACRITICS);
+    #endif
+    bool useEnhancedPlainSearch = !patternIsRegex && searchFlags != LDOM_FIND_TEXT_NONE;
+    bool useEnhancedRegexSearch = patternIsRegex && (searchFlags & LDOM_FIND_TEXT_MATCH_ACROSS_TEXT_NODES) != 0;
+    if (useEnhancedPlainSearch) {
+        // This enhanced path stays deliberately narrower than a generic Unicode
+        // search engine. It supports only the equivalences we can map back to
+        // exact DOM offsets at low cost: cross-text-node matching inside one
+        // rendered block, a few explicit punctuation/space folds, and optional
+        // canonical or compatibility decomposition/reordering so differently
+        // encoded Unicode text can compare equal. Optional ignore-diacritics
+        // remains a separate flag because it deliberately drops Unicode mark
+        // characters after decomposition: it changes which marks are treated as
+        // significant, not just how the same text can be encoded.
+        // Process pattern the same way block text will be processed later so
+        // the plain matcher can compare two strings that went through the same
+        // folding/normalization pipeline.
+        pattern = buildFoldedFindTextPattern(pattern, caseInsensitive, searchFlags);
+    } else if (useEnhancedRegexSearch) {
+        // Regex can also search across visible text nodes when explicitly asked
+        // to do so with MATCH_ACROSS_TEXT_NODES, but it always runs on the raw
+        // per-block text buffer. We intentionally ignore the other enhancement
+        // flags here so regexp syntax still means exactly what the regexp user
+        // wrote, instead of acting on a folded/normalized shadow string.
+        searchFlags = LDOM_FIND_TEXT_MATCH_ACROSS_TEXT_NODES;
+        #if USE_SRELL_REGEX == 1
+            if ( caseInsensitive )
+                lowercasePattern( pattern );
+        #endif
+    } else if ( caseInsensitive ) {
         #if USE_SRELL_REGEX != 1
             pattern.lowercase();
         #else
@@ -12719,9 +13859,13 @@ bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse
                 lowercasePattern( pattern );
         #endif
     }
-    words.clear();
+    ranges.clear();
     if ( pattern.empty() )
         return false;
+    if ( useEnhancedPlainSearch || useEnhancedRegexSearch ) {
+        // Enhanced search needs the block buffer/origin mapping path.
+        return findTextEnhanced(pattern, caseInsensitive, reverse, _start, _end, ranges, maxCount, maxHeight, maxHeightCheckStartY, checkMaxFromStart, patternIsRegex, searchFlags);
+    }
     if ( reverse ) {
         // reverse search
         if ( !_end.isText() ) {
@@ -12740,7 +13884,7 @@ bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse
                 ldomXPointer p( _end.getNode(), offs );
                 int currentTextY = p.toPoint().y;
                 if ( currentTextY<firstFoundTextY-maxHeight )
-                    return words.length()>0;
+                    return ranges.length()>0;
             }
 
             if ( caseInsensitive )
@@ -12753,14 +13897,14 @@ bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse
                     if (maxHeightCheckStartY == -1 || currentTextY <= maxHeightCheckStartY)
                         firstFoundTextY = currentTextY;
                 }
-                words.add( ldomWord(_end.getNode(), offs, endpos ) );
+                ranges.add( new ldomXRange(ldomXPointerEx(_end.getNode(), offs), ldomXPointerEx(_end.getNode(), endpos), 1) );
                 offs--;
             }
             if ( !_end.prevVisibleText() )
                 break;
             txt = _end.getNode()->getText();
             _end.setOffset(txt.length());
-            if ( words.length() >= maxCount )
+            if ( ranges.length() >= maxCount )
                 break;
         }
     } else {
@@ -12781,7 +13925,7 @@ bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse
                 int currentTextY = p.toPoint().y;
                 if ( (checkMaxFromStart && currentTextY>=firstFoundTextY+maxHeight) ||
 					currentTextY>firstFoundTextY+maxHeight )
-                    return words.length()>0;
+                    return ranges.length()>0;
             }
 
             lString32 txt = _start.getNode()->getText();
@@ -12794,22 +13938,22 @@ bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse
                     int currentTextY = p.toPoint().y;
                     if (checkMaxFromStart) {
                         if ( currentTextY>=firstFoundTextY+maxHeight )
-                            return words.length()>0;
+                            return ranges.length()>0;
                     } else {
                         if (maxHeightCheckStartY == -1 || currentTextY >= maxHeightCheckStartY)
                             firstFoundTextY = currentTextY;
                     }
                 }
-                words.add( ldomWord(_start.getNode(), offs, endpos ) );
+                ranges.add( new ldomXRange(ldomXPointerEx(_start.getNode(), offs), ldomXPointerEx(_start.getNode(), endpos), 1) );
                 offs++;
             }
             if ( !_start.nextVisibleText() )
                 break;
-            if ( words.length() >= maxCount )
+            if ( ranges.length() >= maxCount )
                 break;
         }
     }
-    return words.length() > 0;
+    return ranges.length() > 0;
 }
 
 /// fill marked ranges list
@@ -13003,6 +14147,9 @@ void ldomXRange::getSegmentRects( LVArray<lvRect> & rects, bool includeImages )
     // Note: this has been updated to also grab inline images (the comments
     // may all still mention "text nodes", which should read ok as we
     // masquerade an image as a single char text node in this processing).
+    // Note: with the added support for initial-letter, whose rect can extend
+    // below the current line height (and that we want as an individual segments),
+    // all .top comparisons below have been updated to also compare .bottom.
 
     // Note: someRect.extend(someOtherRect) and !someRect.isEmpty() expect
     // a rect to have both width and height non-zero. So, make sure
@@ -13157,7 +14304,8 @@ void ldomXRange::getSegmentRects( LVArray<lvRect> & rects, bool includeImages )
                     int prevCharRectCtx;
                     if ( prevPos.getRectEx(prevCharRect, true, &prevCharRectCtx) ) {
                         bool prevIsRtl = (prevCharRectCtx & RECT_CTX_IS_RTL) != 0;
-                        if ( prevIsRtl == startIsRtl && prevCharRect.top == nodeStartRect.top ) {
+                        if ( prevIsRtl == startIsRtl && prevCharRect.top == nodeStartRect.top
+                                && prevCharRect.bottom == nodeStartRect.bottom ) {
                             // On a same paragraph and on a same line, and what comes before is
                             // in the same direction: we should not merge our first segments.
                             forceAddBidiSegment = true;
@@ -13179,8 +14327,10 @@ void ldomXRange::getSegmentRects( LVArray<lvRect> & rects, bool includeImages )
         //   else if (nodeStartRect.left < lineStartRect.right)
         // but it makes a 2-lines-tall single segment if text-indent is larger
         // than previous line end.
-        // So, use .top comparison
-        else if (nodeStartRect.top > lineStartRect.top) {
+        // So, use .top comparison, but also split if a different height starts
+        // on the same top (currently, this can happen only with initial-letter)
+        else if (nodeStartRect.top > lineStartRect.top
+                || (nodeStartRect.top == lineStartRect.top && nodeStartRect.bottom != lineStartRect.bottom)) {
             // We ended last node on a line, but a new node starts (or previous
             // one continues) on a different line.
             if ( hasBidiPendingSegment ) {
@@ -13249,8 +14399,8 @@ void ldomXRange::getSegmentRects( LVArray<lvRect> & rects, bool includeImages )
                 nodeStartRectCtx = RECT_CTX_NONE;
                 continue;
             }
-            if (curCharRect.top == nodeStartRect.top) { // end of range is on current line
-                // (Two offsets in a same text node with the same tops are on the same line)
+            if (curCharRect.top == nodeStartRect.top && curCharRect.bottom == nodeStartRect.bottom) { // end of range is on current line
+                // (Two offsets in a same text node with the same top/bottom are on the same line)
                 lineStartRect.extend(curCharRect);
                 // lineStartRect will be added after loop exit
                 break; // we're done
@@ -13272,7 +14422,7 @@ void ldomXRange::getSegmentRects( LVArray<lvRect> & rects, bool includeImages )
                 nodeStartRectCtx = RECT_CTX_NONE;
                 continue;
             }
-            if (curCharRect.top == nodeStartRect.top) {
+            if (curCharRect.top == nodeStartRect.top && curCharRect.bottom == nodeStartRect.bottom) {
                 // Extend line up to the end of this node, but don't add it yet,
                 // lineStartRect can still be extended with (parts of) next text nodes
                 lineStartRect.extend(curCharRect);
@@ -13318,7 +14468,7 @@ void ldomXRange::getSegmentRects( LVArray<lvRect> & rects, bool includeImages )
                 go_on = false;
                 break;
             }
-            if (curCharRect.top != nodeStartRect.top) { // no more on the same line
+            if (curCharRect.top != nodeStartRect.top || curCharRect.bottom != nodeStartRect.bottom) { // no longer on the same line
                 // Unless BiDi and we didn't take that shortcut, it should not
                 // happen, we should have dealt with it as 2)
                 if ( ! prevCharRect.isEmpty() ) {
@@ -15239,6 +16389,9 @@ public:
         else if ( STYLE_HAS_CR_HINT(style, TEXT_SELECTION_BLOCK) ) {
             newBlock = true;
         }
+        else if ( elem->getNodeId() == el_br ) {
+            newBlock = true;
+        }
         else if ( rm == erm_inline ) {
             // Don't set newBlock if rendering method is erm_inline,
             // no matter the original CSS display.
@@ -16707,6 +17860,9 @@ void ldomDocumentWriterFilter::OnTagClose( const lChar32 * /*nsname*/, const lCh
         }
     }
 
+    if ( id == el_style && curNodeId == el_style )
+        _inHeadStyle = false;
+
     // Parse <link rel="stylesheet">, put the css file link in _stylesheetLinks,
     // they will be added to <body><stylesheet> when we meet <BODY>
     // (duplicated in ldomDocumentWriter::OnTagClose)
@@ -16794,7 +17950,6 @@ void ldomDocumentWriterFilter::OnText( const lChar32 * text, int len, lUInt32 fl
     // Accumulate <HEAD><STYLE> content
     if (_inHeadStyle) {
         _headStyleText << lString32(text, len);
-        _inHeadStyle = false;
         return;
     }
 
@@ -16883,9 +18038,9 @@ void ldomDocumentWriterFilter::OnText( const lChar32 * text, int len, lUInt32 fl
             bool isHr = false;
             if ( autoPara ) {
                 while ( (*text==' ' || *text=='\t' || *text==160) && len > 0 ) {
+                    leftSpace += (*text == '\t') ? 8 : 1;
                     text++;
                     len--;
-                    leftSpace += (*text == '\t') ? 8 : 1;
                 }
                 paraTag = leftSpace > 8 ? U"h2" : U"p";
                 lChar32 ch = 0;
@@ -17788,6 +18943,7 @@ bool tinyNodeCollection::updateLoadedStyles( bool enabled )
     LVArray<css_style_ref_t> * list = _styles.getIndex();
 
     _fontMap.clear(); // style index to font index
+    int currentDocFragmentIdx = -1; // tracked below as we cross DocFragment boundaries, in document order
 
     for ( int i=0; i<count; i++ ) {
         int offs = i*TNC_PART_LEN;
@@ -17799,13 +18955,21 @@ bool tinyNodeCollection::updateLoadedStyles( bool enabled )
         for ( int j=0; j<sz; j++ ) {
             buf[j].setDocumentIndex( _docIndex );
             if ( buf[j].isElement() ) {
+                // Each DocFragment may declare @font-face rules scoped to itself.
+                // Clear the style→font cache at each boundary so nodes in later
+                // DocFragments re-resolve against their own DocFragment's font scope
+                // rather than reusing a resolution from a prior DocFragment.
+                if ( buf[j].getNodeId() == el_DocFragment ) {
+                    _fontMap.clear();
+                    currentDocFragmentIdx = (int)buf[j].getNodeIndex();
+                }
                 lUInt16 style = getNodeStyleIndex( buf[j]._handle._dataIndex );
                 if ( enabled && style!=0 ) {
                     css_style_ref_t s = list->get( style );
                     if ( !s.isNull() ) {
                         lUInt16 fntIndex = _fontMap.get( style );
                         if ( fntIndex==0 ) {
-                            LVFontRef fnt = getFont(&buf[j], s.get(), getFontContextDocIndex());
+                            LVFontRef fnt = getFont(&buf[j], s.get(), getFontContextDocIndex(), currentDocFragmentIdx);
                             fntIndex = (lUInt16)_fonts.cache( fnt );
                             if ( fnt.isNull() ) {
                                 CRLog::error("font not found for style!");
@@ -19147,7 +20311,7 @@ const lString32 & ldomNode::getFirstInnerAttributeValue( lUInt16 nsid, lUInt16 i
 }
 
 /// returns all attribute values by attribute name id, looking at all children
-const void ldomNode::getAllInnerAttributeValues( lUInt16 nsid, lUInt16 id, lString32Collection & values ) const
+void ldomNode::getAllInnerAttributeValues( lUInt16 nsid, lUInt16 id, lString32Collection & values ) const
 {
     ASSERT_NODE_NOT_NULL;
     values.clear();
@@ -19397,7 +20561,7 @@ lString8 ldomNode::getText8( lChar8 blockDelimiter, int maxSize ) const
                 if (i >= getChildCount() - 1)
                     break;
                 if ( blockDelimiter && child->isElement() ) {
-                    if ( child->getStyle()->display == css_d_block )
+                    if ( !child->getStyle().isNull() && child->getStyle()->display == css_d_block )
                         txt << blockDelimiter;
                 }
             }
@@ -19608,7 +20772,10 @@ static void updateStyleData( ldomNode * node )
 #endif
 
 #if BUILD_LITE!=1
-static void updateStyleDataRecursive( ldomNode * node, LVDocViewCallback * progressCallback, int & lastProgressPercent )
+// docFragmentIdx: the DocFragment sibling index `node` is nested under, tracked
+// down through the recursion as we go (rather than have initNodeFont() walk
+// back up the ancestor chain to re-discover it for every single node).
+static void updateStyleDataRecursive( ldomNode * node, LVDocViewCallback * progressCallback, int & lastProgressPercent, int docFragmentIdx )
 {
     if ( !node->isElement() )
         return;
@@ -19617,6 +20784,8 @@ static void updateStyleDataRecursive( ldomNode * node, LVDocViewCallback * progr
     // DocFragment (for epub) and body (for html) may hold some stylesheet
     // as first child or a link to stylesheet file in attribute
     if ( node->getNodeId()==el_DocFragment || node->getNodeId()==el_body ) {
+        if ( node->getNodeId()==el_DocFragment )
+            docFragmentIdx = (int)node->getNodeIndex();
         styleSheetChanged = node->applyNodeStylesheet();
         if ( styleSheetChanged ) {
             // For HTML files, if the parent of this <body> is a <html>,
@@ -19625,7 +20794,7 @@ static void updateStyleDataRecursive( ldomNode * node, LVDocViewCallback * progr
             // element, will be initNodeStyle()'ed just below.)
             ldomNode * parentNode = node->getParentNode();
             if ( parentNode->getNodeId() == el_html ) {
-                parentNode->initNodeStyle();
+                parentNode->initNodeStyle(docFragmentIdx);
             }
         }
         // We don't have access to much metric to show the progress of
@@ -19643,12 +20812,12 @@ static void updateStyleDataRecursive( ldomNode * node, LVDocViewCallback * progr
         }
     }
 
-    node->initNodeStyle();
+    node->initNodeStyle(docFragmentIdx);
     int n = node->getChildCount();
     for ( int i=0; i<n; i++ ) {
         ldomNode * child = node->getChildNode(i);
         if ( child->isElement() )
-            updateStyleDataRecursive( child, progressCallback, lastProgressPercent );
+            updateStyleDataRecursive( child, progressCallback, lastProgressPercent, docFragmentIdx );
     }
     if ( styleSheetChanged )
         node->getDocument()->getStyleSheet()->pop();
@@ -19661,7 +20830,7 @@ void ldomNode::initNodeStyleRecursive( LVDocViewCallback * progressCallback )
         progressCallback->OnNodeStylesUpdateStart();
     getDocument()->_fontMap.clear();
     int lastProgressPercent = -1;
-    updateStyleDataRecursive( this, progressCallback, lastProgressPercent );
+    updateStyleDataRecursive( this, progressCallback, lastProgressPercent, -1 );
     //recurseElements( updateStyleData );
     if (progressCallback)
         progressCallback->OnNodeStylesUpdateEnd();
@@ -20085,7 +21254,7 @@ void ldomNode::setStyle( css_style_ref_t & style )
     }
 }
 
-bool ldomNode::initNodeFont()
+bool ldomNode::initNodeFont(int docFragmentIdx)
 {
     if ( !isElement() )
         return false;
@@ -20098,7 +21267,7 @@ bool ldomNode::initNodeFont()
             CRLog::error("style not found for index %d", style);
             s = getDocument()->_styles.get( style );
         }
-        LVFontRef fnt = ::getFont(this, s.get(), getDocument()->getFontContextDocIndex());
+        LVFontRef fnt = ::getFont(this, s.get(), getDocument()->getFontContextDocIndex(), docFragmentIdx);
         fntIndex = (lUInt16)getDocument()->_fonts.cache( fnt );
         if ( fnt.isNull() ) {
             CRLog::error("font not found for style!");
@@ -20125,17 +21294,26 @@ bool ldomNode::initNodeFont()
     return true;
 }
 
-void ldomNode::initNodeStyle()
+void ldomNode::initNodeStyle(int docFragmentIdx)
 {
     // assume all parent styles already initialized
     if ( !getDocument()->isDefStyleSet() )
         return;
     if ( isElement() ) {
+        if ( getNodeId() == el_DocFragment ) {
+            // Style->font resolution is cached below (in initNodeFont()) keyed
+            // by style index only, not by DocFragment, so clear it at each
+            // DocFragment boundary: a style shared with a prior DocFragment must
+            // not reuse a font that was resolved under that other DocFragment's
+            // @font-face scope.
+            getDocument()->_fontMap.clear();
+        }
         if ( isRoot() || getParentNode()->isRoot() )
         {
             setNodeStyle( this,
                 getDocument()->getDefaultStyle(),
-                getDocument()->getDefaultFont()
+                getDocument()->getDefaultFont(),
+                docFragmentIdx
             );
         }
         else
@@ -20170,7 +21348,8 @@ void ldomNode::initNodeStyle()
 #endif
             setNodeStyle( this,
                 style,
-                font
+                font,
+                docFragmentIdx
                 );
 #if DEBUG_DOM_STORAGE==1
             if ( this->getStyle().isNull() ) {
@@ -20616,6 +21795,17 @@ bool ldomNode::getNodeListMarker( int & counterValue, lString32 & marker, int & 
 #endif
 }
 
+/// walks up from this node to the nearest DocFragment ancestor and returns
+/// its sibling index, or -1 if none is found
+int ldomNode::getDocFragmentIdx() const
+{
+    ASSERT_NODE_NOT_NULL;
+    for ( const ldomNode * n = this; n && !n->isNull() && !n->isRoot(); n = n->getParentNode() ) {
+        if ( n->getNodeId() == el_DocFragment )
+            return n->getNodeIndex();
+    }
+    return -1;
+}
 
 /// returns first child node
 ldomNode * ldomNode::getFirstChild() const
@@ -20681,6 +21871,81 @@ void ldomNode::addChild( lInt32 childNodeIndex )
         modify(); // convert to mutable element
     tinyElement * me = NPELEM;
     me->_children.add( childNodeIndex );
+}
+
+bool ldomNode::removeStandaloneWhitespaceTextChildrenInMixedContent( bool handleFloating )
+{
+#if BUILD_LITE!=1
+    ASSERT_NODE_NOT_NULL;
+    if ( !isElement() )
+        return false;
+    // In mixed block/inline content, most inline runs are often just whitespace
+    // separators between block siblings (typical HTML pretty-printing). The
+    // legacy autoboxChildren() path would later remove them one by one from the
+    // middle of a potentially huge _children array, which is quadratic. Compact
+    // them in one pass here, now that styles and rendMethods tell us whether
+    // such whitespace is really ignorable in this context.
+    tinyElement * me = isPersistent() ? NULL : NPELEM;
+    int childCount = getChildCount();
+    if ( childCount == 0 )
+        return false;
+    LVArray<lInt32> keptChildren;
+    bool compacting = false;
+    for ( int i=0; i<childCount; ) {
+        ldomNode * node = getChildNode(i);
+        if ( node->isWhitespaceText() ) {
+            int j = i;
+            while ( j+1 < childCount && getChildNode(j+1)->isWhitespaceText() )
+                j++;
+            ldomNode * prev = i > 0 ? getChildNode(i-1) : NULL;
+            ldomNode * next = j+1 < childCount ? getChildNode(j+1) : NULL;
+            bool prevInlineish = prev && ( isInlineNode(prev) || (handleFloating && isFloatingNode(prev)) );
+            bool nextInlineish = next && ( isInlineNode(next) || (handleFloating && isFloatingNode(next)) );
+            // Keep whitespace only when it sits between inline-ish siblings.
+            // Leading/trailing whitespace around such runs, and whitespace
+            // between block siblings, would be trimmed or removed later by
+            // autoboxChildren(); doing it in one pass avoids many costly
+            // middle-of-array removals on huge child collections.
+            bool keepRun = prevInlineish && nextInlineish && ( isInlineNode(prev) || isInlineNode(next) );
+            if ( keepRun ) {
+                if ( compacting ) {
+                    for ( int k=i; k<=j; k++ )
+                        keptChildren.add( me->_children[k] );
+                }
+            }
+            else {
+                if ( !compacting ) {
+                    // Keep the common no-removal path cheap: delay both modify()
+                    // and temporary array allocation until we have found the
+                    // first whitespace run that should really be dropped.
+                    if ( !me ) {
+                        modify();
+                        me = NPELEM;
+                    }
+                    compacting = true;
+                    keptChildren.reserve(childCount);
+                    for ( int k=0; k<i; k++ )
+                        keptChildren.add( me->_children[k] );
+                }
+                for ( int k=i; k<=j; k++ )
+                    getChildNode(k)->destroy();
+            }
+            i = j + 1;
+            continue;
+        }
+        if ( compacting )
+            keptChildren.add( me->_children[i] );
+        i++;
+    }
+    if ( compacting ) {
+        me->_children = keptChildren;
+        return true;
+    }
+    return false;
+#else
+    CR_UNUSED(handleFloating);
+    return false;
+#endif
 }
 
 /// move range of children startChildIndex to endChildIndex inclusively to specified element
@@ -21155,15 +22420,13 @@ LVImageSourceRef ldomNode::getObjectImageSource()
 }
 
 /// register embedded document fonts in font manager, if any exist in document
+/// note: currently only called from loadCacheFileContent(), to re-register fonts
+/// deserialized from the cache file's _fontList
 void ldomDocument::registerEmbeddedFonts()
 {
     if (_fontList.empty())
         return;
     int list = _fontList.length();
-    lString8 x=lString8("");
-    lString32Collection flist;
-    fontMan->getFaceList(flist);
-    int cnt = flist.length();
     for (int i = 0; i < list; i++) {
         LVEmbeddedFontDef *item = _fontList.get(i);
         lString32 url = item->getUrl();
@@ -21174,40 +22437,79 @@ void ldomDocument::registerEmbeddedFonts()
                 if (!tmp.empty()) {face=tmp;break;}
             }
         }
-        if ((!x.empty() && x.pos(face)!=-1) || url.empty()) {
+        if (url.empty()) {
+            continue;
+        }
+        if (item->getIsLocal()) {
+            // @font-face { font-family: face; src: local("url"); }
+            // url names an already-installed system font; alias `face` to it,
+            // scoped to the DocFragment that originally declared it.
+            if (!fontMan->RegisterDocumentFontAlias(getDocIndex(), face, UnicodeToLocal(url), item->getDocFragmentIdx())) {
+                //CRLog::error("Failed to find local font face: %s referenced by font-face %s", LCSTR(url), face.c_str());
+            }
             continue;
         }
         if (url.startsWithNoCase(lString32("res://")) || url.startsWithNoCase(lString32("file://"))) {
-            if (!fontMan->RegisterExternalFont(getDocIndex(), item->getUrl(), item->getFace(), item->getBold(), item->getItalic())) {
+            // @font-face { font-family: face; src: url("res://...") or url("file://..."); }
+            // url points to a font file outside the document container (e.g. a KOReader resource).
+            if (!fontMan->RegisterExternalFont(getDocIndex(), item->getUrl(), item->getFace(), item->getWeight(), item->getWidth(), item->getItalic(), item->getDocFragmentIdx())) {
                 //CRLog::error("Failed to register external font face: %s file: %s", item->getFace().c_str(), LCSTR(item->getUrl()));
             }
             continue;
         }
-        else {
-            if (!fontMan->RegisterDocumentFont(getDocIndex(), _container, item->getUrl(), item->getFace(), item->getBold(), item->getItalic())) {
-                //CRLog::error("Failed to register document font face: %s file: %s", item->getFace().c_str(), LCSTR(item->getUrl()));
-                lString32 fontface = lString32("");
-                for (int j = 0; j < cnt; j = j + 1) {
-                fontface = flist[j];
-                do { (fontface.replace(lString32(" "), lString32("\0"))); }
-                while (fontface.pos(lString32(" ")) != -1);
-                do { (url.replace(lString32(" "), lString32("\0"))); }
-                while (url.pos(lString32(" ")) != -1);
-                 if (fontface.lowercase().pos(url.lowercase()) != -1) {
-                    if(fontMan->SetAlias(face, UnicodeToLocal(flist[j]), getDocIndex(),item->getBold(),item->getItalic())){
-                    x.append(face).append(lString8(","));
-                        CRLog::debug("font-face %s matches local font %s",face.c_str(),LCSTR(flist[j]));
-                    break;}
-                 }
-                }
-            }
+        // @font-face { font-family: face; src: url("fonts/foo.ttf"); }
+        // url is a path relative to the document container (e.g. an EPUB-embedded font).
+        if (!fontMan->RegisterDocumentFont(getDocIndex(), _container, item->getUrl(), item->getFace(), item->getWeight(), item->getWidth(), item->getItalic(), item->getDocFragmentIdx())) {
+            //CRLog::error("Failed to register document font face: %s file: %s", item->getFace().c_str(), LCSTR(item->getUrl()));
         }
     }
 }
-/// unregister embedded document fonts in font manager, if any exist in document
-void ldomDocument::unregisterEmbeddedFonts()
+
+/// Registers a font declared by a parsed @font-face CSS rule (called as a
+/// side-effect of CSS parsing, never from registerEmbeddedFonts()'s cache
+/// re-open path) and records it in _fontList for cache serialisation.
+/// The _fontList append only happens on successful registration, so that a
+/// duplicate @font-face rule (e.g. repeated inline <style> across spine
+/// items) is a cheap no-op rather than corrupting the serialised list.
+/// Registering here, immediately as each rule is parsed, is what lets a
+/// DocFragment's @font-face rules take effect before that same DocFragment's
+/// body is styled (parseStyleSheet runs right before body styling, per
+/// DocFragment). Without this, fonts would only become known to fontMan in a
+/// separate batch after all DocFragments were processed, so early fragments
+/// would style against an incomplete font registry and fall back to the
+/// default font -- the same bug class the old pre/post-scan + forceReinitStyles()
+/// design in epubfmt.cpp existed to paper over.
+bool ldomDocument::registerFontFace(lString32 url, lString8 face, int weight, int width, bool italic, bool isLocal)
 {
-    fontMan->UnregisterDocumentFonts(_docIndex);
+    if (url.empty() || face.empty())
+        return false;
+    int docFragIdx = _parsingDocFragmentIdx;
+    bool registered;
+    if (isLocal) {
+        // src: local() resolves to a system font alias. The resolved target
+        // (an installed system font) is always the same regardless of scope,
+        // but the alias *mapping* itself is fragment-scoped: two DocFragments
+        // may map the same family name to different local() targets, so
+        // docFragIdx is passed through rather than registering document-wide.
+        registered = fontMan->RegisterDocumentFontAlias(getDocIndex(), face, UnicodeToLocal(url), docFragIdx);
+    }
+    else if (url.startsWithNoCase(lString32("res://")) || url.startsWithNoCase(lString32("file://"))) {
+        registered = fontMan->RegisterExternalFont(getDocIndex(), url, face, weight, width, italic, docFragIdx);
+    }
+    else {
+        registered = fontMan->RegisterDocumentFont(getDocIndex(), _container, url, face, weight, width, italic, docFragIdx);
+    }
+    if (registered) {
+        _fontList.add(url, face, weight, width, italic, isLocal, docFragIdx);
+        // A node styled earlier in this same fresh parse may have already
+        // resolved (and cached in _fontMap, keyed by style index) a fallback
+        // font for a style referencing this family before it was registered.
+        // Drop the whole map so any such stale resolution is redone against
+        // the now-updated font registry -- see FONTFACE_PARSER_REFACTOR.md,
+        // "Bug found via runtime verification: stale font-resolution cache".
+        _fontMap.clear();
+    }
+    return registered;
 }
 
 /// returns object image stream
@@ -21231,8 +22533,10 @@ LVStreamRef ldomDocument::getObjectImageStream( lString32 refName )
         if ( data.startsWith(lString32("data:image/svg+xml")) ) {
             int pos = data.pos(U',');
             if ( pos > 0 ) {
-                // The attribute value has already been url-decoded at parsing time
-                lString8 plaindata = UnicodeToUtf8(refName.substr(pos+1));
+                // The payload may or may not be percent-encoded (eg. a CSS
+                // background-image - DecodeHTMLUrlString() is a no-op when
+                // there is nothing to decode.
+                lString8 plaindata = UnicodeToUtf8(DecodeHTMLUrlString(refName.substr(pos+1)));
                 ref = LVCreateStringStream(plaindata);
                 return ref;
             }
@@ -21298,31 +22602,40 @@ void ldomDocument::setNodeNumberingProps( lUInt32 nodeDataIndex, ListNumberingPr
     lists.set(nodeDataIndex, v);
 }
 
-/// returns the sum of this node and its parents' top and bottom margins, borders and paddings
+/// returns the sum of the decorations (margin, border, padding) enclosing this node in document flow
 /// (provide account_height_below_strut_baseline=true for images, as they align on the baseline,
 /// so their container would be larger because of the strut)
 int ldomNode::getSurroundingAddedHeight(bool account_height_below_strut_baseline)
 {
     int h = 0;
     ldomNode * n = this;
+    // Reserve an ancestor's top/bottom decorations only while this node is
+    // still at that edge in the block flow. Body padding should constrain
+    // an image that is the body's only block content, but not one between
+    // other blocks.
+    bool has_top_edge = true;
+    bool has_bottom_edge = true;
     while (true) {
         ldomNode * parent = n->getParentNode();
         lvdom_element_render_method rm = n->getRendMethod();
         if ( rm != erm_inline && rm != erm_invisible && rm != erm_killed) {
-            // Add offset of border and padding
+            // Margins and padding in % are scaled according to parent's width.
             int base_width = 0;
             if ( parent && !(parent->isNull()) ) {
-                // margins and padding in % are scaled according to parent's width
                 RenderRectAccessor fmt( parent );
                 base_width = fmt.getWidth();
             }
             css_style_ref_t style = n->getStyle();
-            h += lengthToPx( n, style->margin[2], base_width );  // top margin
-            h += lengthToPx( n, style->margin[3], base_width );  // bottom margin
-            h += lengthToPx( n, style->padding[2], base_width ); // top padding
-            h += lengthToPx( n, style->padding[3], base_width ); // bottom padding
-            h += measureBorder(n, 0); // top border
-            h += measureBorder(n, 2); // bottom border
+            if ( has_top_edge ) {
+                h += lengthToPx( n, style->margin[2], base_width );
+                h += lengthToPx( n, style->padding[2], base_width );
+                h += measureBorder(n, 0);
+            }
+            if ( has_bottom_edge ) {
+                h += lengthToPx( n, style->margin[3], base_width );
+                h += lengthToPx( n, style->padding[3], base_width );
+                h += measureBorder(n, 2);
+            }
             if ( account_height_below_strut_baseline && rm == erm_final ) {
                 if ( n == this && isImage() ) {
                     // We're usually called on an image by lvtextfm.cpp, where lvrend.cpp,
@@ -21375,6 +22688,25 @@ int ldomNode::getSurroundingAddedHeight(bool account_height_below_strut_baseline
         }
         if ( !parent || parent->isNull() )
             break;
+        // Look for direct block-like siblings on either side. Text/inline,
+        // hidden/killed nodes and floatBoxes do not move normal-flow content.
+        for ( int side = 0; side < 2; side++ ) {
+            bool top = side == 0;
+            int idx = n->getNodeIndex() + (top ? -1 : 1);
+            while ( idx >= 0 && idx < parent->getChildCount() ) {
+                ldomNode * sibling = parent->getChildNode(idx);
+                lvdom_element_render_method rm = sibling->getRendMethod(); // returns erm_invisible for text nodes
+                if ( rm != erm_inline && rm != erm_invisible && rm != erm_killed && !sibling->isFloatingBox() )
+                    break; // There is a sibling in the block axis: this is not an edge
+                idx += top ? -1 : 1;
+            }
+            if ( idx >= 0 && idx < parent->getChildCount() ) {
+                if ( top )
+                    has_top_edge = false;
+                else
+                    has_bottom_edge = false;
+            }
+        }
         n = parent;
     }
     return h;
@@ -21965,6 +23297,41 @@ bool LVPageMapItem::deserialize( ldomDocument * doc, SerialBuf & buf )
     return !buf.error();
 
 }
+
+/// order items by their resolved document Y position
+void LVPageMap::sortByDocY()
+{
+    // _doc_y must have been resolved by LVDocView::updatePageMapInfo() before we're called.
+    // Items sharing the same position are tie-broken on their _index, so they keep their
+    // relative order (a page list may reference the same location twice, and unresolved
+    // items are given the position of their predecessor).
+    // We use an insertion sort: page lists are small (a few hundred items at most), and
+    // they are usually already ordered or nearly so - which this handles in O(n) passes,
+    // while needing no additional dependency (LVPtrVector::sort() uses qsort(), which
+    // is not stable, and we don't want to pull in <algorithm> for std::stable_sort()).
+    int nb = _children.length();
+    for ( int i=1; i<nb; i++ ) {
+        LVPageMapItem * item = _children[i];
+        int j = i - 1;
+        while ( j >= 0 ) {
+            LVPageMapItem * prev = _children[j];
+            bool prev_is_after = prev->_doc_y != item->_doc_y ? prev->_doc_y > item->_doc_y
+                                                              : prev->_index > item->_index;
+            if ( !prev_is_after )
+                break;
+            _children[j+1] = prev; // shift it right (don't use LVPtrVector::set(),
+                                   // which would delete the item it overwrites)
+            j--;
+        }
+        _children[j+1] = item;
+    }
+    // Keep _index in sync with the new order, so it still is the index of the item
+    // in this page map (as set by addPage()), and still a valid tie-break above if
+    // we are called again.
+    for ( int i=0; i<nb; i++ )
+        _children[i]->_index = i;
+}
+
 /// serialize to byte array (pointer will be incremented by number of bytes written)
 bool LVPageMap::serialize( SerialBuf & buf )
 {
@@ -22250,7 +23617,7 @@ void runBasicTinyDomUnitTests()
         style1->font_size.type = css_val_px;
         style1->font_size.value = 24 << 8;
         style1->font_name = cs8("Arial");
-        style1->font_weight = css_fw_400;
+        style1->font_weight = 400;
         style1->font_style = css_fs_normal;
         style1->font_features.type = css_val_unspecified;
         style1->font_features.value = 0;
@@ -22283,7 +23650,7 @@ void runBasicTinyDomUnitTests()
         style2->font_size.type = css_val_px;
         style2->font_size.value = 24 << 8;
         style2->font_name = cs8("Arial");
-        style2->font_weight = css_fw_400;
+        style2->font_weight = 400;
         style2->font_style = css_fs_normal;
         style2->font_features.type = css_val_unspecified;
         style2->font_features.value = 0;
@@ -22316,7 +23683,7 @@ void runBasicTinyDomUnitTests()
         style3->font_size.type = css_val_px;
         style3->font_size.value = 24 << 8;
         style3->font_name = cs8("Arial");
-        style3->font_weight = css_fw_400;
+        style3->font_weight = 400;
         style3->font_style = css_fs_normal;
         style3->font_features.type = css_val_unspecified;
         style3->font_features.value = 0;

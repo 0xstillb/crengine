@@ -13,6 +13,8 @@
 
 *******************************************************/
 
+#include "crsetup.h"
+
 #include "../include/lvstsheet.h"
 #include "../include/lvtinydom.h"
 #include "../include/fb2def.h"
@@ -63,7 +65,10 @@ enum css_decl_code {
     cssd_font_size,
     cssd_font_style,
     cssd_font_weight,
+    cssd_font_width,
+    cssd_font_width2,             // font-stretch, legacy name of font-width
     cssd_font_features,           // font-feature-settings (not yet parsed)
+    cssd_font_optical_sizing,
     cssd_font_variant,            // all these are parsed specifically and mapped into
     cssd_font_variant_ligatures,  // the same style->font_features 31 bits bitmap
     cssd_font_variant_ligatures2, // -webkit-font-variant-ligatures (former Webkit property)
@@ -73,6 +78,8 @@ enum css_decl_code {
     cssd_font_variant_east_asian,
     cssd_font_variant_alternates,
     cssd_text_indent,
+    cssd_initial_letter,
+    cssd_initial_letter2, // -webkit-initial-letter
     cssd_line_height,
     cssd_letter_spacing,
     cssd_width,
@@ -117,6 +124,11 @@ enum css_decl_code {
     cssd_border_right,
     cssd_border_bottom,
     cssd_border_left,
+    cssd_border_top_left_radius,
+    cssd_border_top_right_radius,
+    cssd_border_bottom_right_radius,
+    cssd_border_bottom_left_radius,
+    cssd_border_radius,
     cssd_background,
     cssd_background_image,
     cssd_background_repeat,
@@ -174,7 +186,10 @@ static const char * css_decl_name[] = {
     "font-size",
     "font-style",
     "font-weight",
+    "font-width",
+    "font-stretch", // legacy name of font-width
     "font-feature-settings",
+    "font-optical-sizing",
     "font-variant",
     "font-variant-ligatures",
     "-webkit-font-variant-ligatures",
@@ -184,6 +199,8 @@ static const char * css_decl_name[] = {
     "font-variant-east-asian",
     "font-variant-alternates",
     "text-indent",
+    "initial-letter",
+    "-webkit-initial-letter",
     "line-height",
     "letter-spacing",
     "width",
@@ -228,6 +245,11 @@ static const char * css_decl_name[] = {
     "border-right",
     "border-bottom",
     "border-left",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "border-radius",
     "background",
     "background-image",
     "background-repeat",
@@ -529,7 +551,8 @@ static lUInt32 parse_important( const char *str ) // does not advance the origin
     return 0;
 }
 
-static inline bool skip_to_next( const char * & str, char stop_char_to_skip, char stop_char_no_skip, char token_sep_char=0 )
+static inline bool skip_to_next( const char * & str, char stop_char_to_skip, char stop_char_no_skip,
+                                 char stop_char_no_skip2=0, bool stop_at_token_boundary=false )
 {
     // https://www.w3.org/TR/CSS2/syndata.html#parsing-errors
     //  "User agents must handle unexpected tokens encountered while
@@ -567,14 +590,15 @@ static inline bool skip_to_next( const char * & str, char stop_char_to_skip, cha
             str++; // skip it
             break;
         }
-        else if ( *str == stop_char_no_skip ) {
+        else if ( *str == stop_char_no_skip || *str == stop_char_no_skip2 ) {
             // i.e. '}' or ')', skipping handled by callers
             break;
         }
-        else if ( *str == token_sep_char ) {
-            // token_sep_char provided and met
+        else if ( stop_at_token_boundary && ( *str == ' ' || *str == '\t' || *str == '\n' || *str == '\r'
+                                                        || ( *str == '/' && str[1] == '*' ) ) ) {
+            // Whitespace/comments separate CSS value tokens
             if ( skip_spaces( str ) ) {
-                if ( *str != stop_char_to_skip && *str != stop_char_no_skip ) {
+                if ( *str != stop_char_to_skip && *str != stop_char_no_skip && *str != stop_char_no_skip2 ) {
                     // Something else before any stop char (before next property or end of declaration)
                     return true;
                 }
@@ -608,7 +632,7 @@ static inline bool next_property( const char * & str )
 
 static inline bool next_token( const char * & str, char stop_char='}')
 {
-    return skip_to_next( str, ';', stop_char, ' ' );
+    return skip_to_next( str, 0, ';', stop_char, true );
 }
 
 static bool parse_integer( const char * & str, unsigned & value)
@@ -776,6 +800,8 @@ bool parse_number_value( const char * & str, css_length_t & value,
         value.type = css_val_ch;
     else if ( substr_icompare( "rem", str ) )
         value.type = css_val_rem;
+    else if ( substr_icompare( "urem", str ) )
+        value.type = css_val_urem;
     else if ( substr_icompare( "px", str ) )
         value.type = css_val_px;
     else if ( substr_icompare( "in", str ) )
@@ -802,6 +828,18 @@ bool parse_number_value( const char * & str, css_length_t & value,
         value.type = css_val_vmin;
     else if ( substr_icompare( "vmax", str ) )
         value.type = css_val_vmax;
+    else if ( substr_icompare( "q", str ) )
+        value.type = css_val_q;
+    else if ( substr_icompare( "rex", str ) )
+        value.type = css_val_rex;
+    else if ( substr_icompare( "rch", str ) )
+        value.type = css_val_rch;
+    else if ( substr_icompare( "lh", str ) )
+        value.type = css_val_lh;
+    else if ( substr_icompare( "rlh", str ) )
+        value.type = css_val_rlh;
+    else if ( substr_icompare( "urlh", str ) )
+        value.type = css_val_urlh;
     else if ( css_is_alpha(*str) ) { // some other unit we don't support
         str = orig_pos; // revert our possible str++
         return false;
@@ -1743,12 +1781,12 @@ void update_style_content_property( css_style_rec_t * style, ldomNode * node ) {
     while ( i < parsed_content_len ) {
         lChar32 ctype = parsed_content[i];
         if ( ctype == 's' ) { // literal string: copy as-is
-            lChar32 len = parsed_content[i] - 1; // (remove added +1)
+            lChar32 len = parsed_content[i+1] - 1; // (remove added +1)
             res.append(parsed_content, i, len+2);
             i += len+2;
         }
         else if ( ctype == 'a' ) { // attribute value: copy as-is
-            lChar32 len = parsed_content[i] - 1; // (remove added +1)
+            lChar32 len = parsed_content[i+1] - 1; // (remove added +1)
             res.append(parsed_content, i, len+2);
             i += len+2;
         }
@@ -2603,7 +2641,7 @@ static const char * css_atrule_name[] = {
     // These ones may or may not have a prelude, and then a CSS block which is only a declaration (and
     // not a full stylesheet as a list of selectors+declarations) which may contain other at-rules
     // All of these are unsupported
-    "font-face", // - already quickly parsed in epubfmt.cpp, ignored at this point
+    "font-face", // + parsed by parse_font_face_rule(), registers fonts as a side effect
     "page",      // - CSS properties used for printing (usually to set larger margins)
         "bottom-center",      // - sub-at-rules allowed inside @page { }
         "bottom-left",        //   The list of names differ among specifications,
@@ -2640,8 +2678,13 @@ static const char * css_atrule_name[] = {
 // Uncomment for debugging @rules processing
 // #define DEBUG_AT_RULES_PROCESSING
 
+// Defined further down (needs css_fw_kw_names/css_fs_names, declared below).
+static void parse_font_face_rule( const char * &str, lxmlDocBase * doc, lString32 codeBase, LVStyleSheet * stylesheet = nullptr );
+
 /// Parse (or skip) @keyword rule
-static bool parse_or_skip_at_rule( const char * &str, lxmlDocBase * doc )
+/// parseFontFace: false from contexts that only gather matching CSS text for
+/// display (e.g. a node style inspector) and must not register fonts as a side effect.
+static bool parse_or_skip_at_rule( const char * &str, lxmlDocBase * doc, lString32 codeBase, bool parseFontFace = true, LVStyleSheet * stylesheet = nullptr )
 {
     // https://developer.mozilla.org/en-US/docs/Web/CSS/At-rule
     // We only handle a few of them, and we may not parse according to the full complex
@@ -2715,6 +2758,17 @@ static bool parse_or_skip_at_rule( const char * &str, lxmlDocBase * doc )
     if ( *str != '{' ) // not the expected block start
         return false;
 
+    // When !parseFontFace, we don't special-case @font-face here: it falls
+    // through to the has_nested_declaration handling below (already set
+    // true for it above), which parses-and-discards its block just like any
+    // other unhandled at-rule.
+    if ( name == css_at_font_face && parseFontFace ) {
+        str++; // skip opening '{'
+        parse_font_face_rule( str, doc, codeBase, stylesheet ); // consumes up to and including the closing '}'
+        skip_spaces(str);
+        return true;
+    }
+
     if ( process_nested_block ) {
         #ifdef DEBUG_AT_RULES_PROCESSING
             printf("++ %.*s\n", str-start, start);
@@ -2741,7 +2795,7 @@ static bool parse_or_skip_at_rule( const char * &str, lxmlDocBase * doc )
     }
     else if ( has_nested_declaration ) {
         LVCssDeclaration tmp_decl;
-        tmp_decl.parse( str, false, doc );
+        tmp_decl.parse( str, false, doc, codeBase );
     }
     #ifdef DEBUG_AT_RULES_PROCESSING
         printf("     done at [...%.*s]%.*s...\n", 10, str-10, 10, str);
@@ -2904,25 +2958,328 @@ static const char * css_fs_names[] =
     NULL
 };
 
-static const char * css_fw_names[] = 
+static const char * css_fw_kw_names[] =
 {
-    "", // css_fw_inherit
     "normal",
     "bold",
     "bolder",
     "lighter",
-    "100",
-    "200",
-    "300",
-    "400",
-    "500",
-    "600",
-    "700",
-    "800",
-    "900",
     NULL
 };
-static const char * css_va_names[] = 
+static const lUInt16 css_fw_kw_vals[] =
+{
+    css_fw_normal,
+    css_fw_bold,
+    css_fw_bolder,
+    css_fw_lighter
+};
+
+static const char * css_fos_names[] =
+{
+    "",
+    "auto",
+    "none",
+    NULL
+};
+
+// font-width (legacy name: font-stretch) keywords and their percentages (in tenths of a percent)
+// https://www.w3.org/TR/css-fonts-4/#font-width-prop
+static const char * css_fwd_kw_names[] =
+{
+    "ultra-condensed",
+    "extra-condensed",
+    "condensed",
+    "semi-condensed",
+    "normal",
+    "semi-expanded",
+    "expanded",
+    "extra-expanded",
+    "ultra-expanded",
+    NULL
+};
+static const lUInt16 css_fwd_kw_vals[] =
+{
+    500, 625, 750, 875, 1000, 1125, 1250, 1500, 2000
+};
+
+// Parses a single font-width value: a keyword, or a non-negative <percentage>.
+// On success, tenths is the value in tenths of a percent, clamped to [1, CSS_FWD_MAX].
+// Bare numbers and other units are invalid, as per spec.
+static bool parse_font_width_value( const char * &str, int & tenths )
+{
+    skip_spaces(str);
+    int kw = parse_name( str, css_fwd_kw_names, -1 );
+    if ( kw >= 0 ) {
+        tenths = css_fwd_kw_vals[kw];
+        return true;
+    }
+    const char * orig = str;
+    css_length_t num_val;
+    if ( !parse_number_value( str, num_val, true, false, false, false, false, false )
+            || num_val.type != css_val_percent ) {
+        str = orig;
+        return false;
+    }
+    int v = (int)(((lInt64)num_val.value * 10 + 128) >> 8); // 24.8 fixed point percent -> tenths
+    if ( v < 1 )
+        v = 1;
+    if ( v > CSS_FWD_MAX )
+        v = CSS_FWD_MAX;
+    tenths = v;
+    return true;
+}
+
+// @font-face descriptors: https://developer.mozilla.org/en-US/docs/Web/CSS/@font-face
+// (font-display is not parsed: it only affects load-time swap/fallback behaviour
+// for network-fetched web fonts, which doesn't apply to fonts read from an EPUB
+// container or the local filesystem. unicode-range is not parsed either: it is
+// not acted on by the font selector.)
+enum css_fontface_descriptor_code {
+    cssff_font_family,
+    cssff_font_weight,
+    cssff_font_style,
+    cssff_font_width,
+    cssff_font_stretch, // legacy name of font-width
+    cssff_src,
+    cssff_unknown
+};
+
+static const char * css_fontface_descriptor_names[] = {
+    "font-family",
+    "font-weight",
+    "font-style",
+    "font-width",
+    "font-stretch", // legacy name of font-width
+    "src",
+    NULL
+};
+
+// Like parse_property_name(), but against the @font-face descriptor name table:
+// matches a descriptor name followed by ':' (skipping spaces), and advances str
+// past the ':' on success.
+static int parse_fontface_descriptor_name( const char * &str )
+{
+    skip_spaces(str);
+    for (int i=0; css_fontface_descriptor_names[i]; i++) {
+        const char * tmp = str;
+        if ( substr_icompare( css_fontface_descriptor_names[i], tmp) ) {
+            skip_spaces(tmp);
+            if ( *tmp == ':' ) {
+                tmp++;
+                skip_spaces(tmp);
+                str = tmp;
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+// Extracts the raw text of a descriptor value, up to (not including) the next
+// top-level ';' or '}', respecting quotes and a single level of balanced parens
+// (so url(), local() and data: URIs containing ';' or ',' are not cut short).
+// Does not advance past the stop character.
+static lString8 extract_fontface_value( const char * &str )
+{
+    const char * start = str;
+    char quote_ch = 0;
+    char closing_paren_ch = 0;
+    while ( *str ) {
+        if ( quote_ch ) {
+            if ( *str == quote_ch )
+                quote_ch = 0;
+        }
+        else if ( closing_paren_ch ) {
+            if ( *str == closing_paren_ch )
+                closing_paren_ch = 0;
+            else if ( *str == '\'' || *str == '\"' )
+                quote_ch = *str;
+        }
+        else if ( *str == ';' || *str == '}' ) {
+            break;
+        }
+        else if ( *str == '\'' || *str == '\"' ) {
+            quote_ch = *str;
+        }
+        else if ( *str == '(' ) {
+            closing_paren_ch = ')';
+        }
+        str++;
+    }
+    lString8 value(start, str-start);
+    value.trim();
+    return value;
+}
+
+// Parses the first src() entry (url(...) or local(...)) out of a @font-face "src"
+// descriptor value, ignoring any further comma-separated fallback entries (this
+// matches the prior epubfmt.cpp parser's behaviour of only using the first valid
+// entry). url(...) paths are resolved against codeBase; local(...) names are font
+// family names, not paths, and are left untouched.
+static bool parse_fontface_src_value( const lString8 & value, lString32 codeBase, lString32 & url, bool & isLocal )
+{
+    const char * str = value.c_str();
+    skip_spaces(str);
+    const char * keyword_start = str;
+    bool is_local;
+    if ( substr_icompare("local", str) )
+        is_local = true;
+    else if ( substr_icompare("url", str) )
+        is_local = false;
+    else
+        return false;
+    skip_spaces(str);
+    if ( *str != '(' )
+        return false;
+    str++; // skip opening '('
+    char quote_ch = 0;
+    int depth = 1;
+    while ( *str && depth > 0 ) {
+        if ( quote_ch ) {
+            if ( *str == quote_ch ) quote_ch = 0;
+        }
+        else if ( *str == '\'' || *str == '\"' ) {
+            quote_ch = *str;
+        }
+        else if ( *str == '(' ) {
+            depth++;
+        }
+        else if ( *str == ')' ) {
+            depth--;
+            if ( depth == 0 )
+                break;
+        }
+        str++;
+    }
+    if ( *str != ')' )
+        return false;
+    str++; // include the closing ')'
+    lString8 token(keyword_start, str-keyword_start);
+    if ( is_local ) {
+        // Strip the "local(" prefix and trailing ')', plus any surrounding quotes.
+        lString8 inner = token.substr(6, token.length() - 7);
+        inner.trim();
+        if ( inner.length() >= 2 &&
+             ((inner[0]=='\"' && inner[inner.length()-1]=='\"') || (inner[0]=='\'' && inner[inner.length()-1]=='\'')) )
+            inner = inner.substr(1, inner.length()-2);
+        url = Utf8ToUnicode(inner);
+    }
+    else {
+        // resolve_url_path() strips the "url(" wrapper and quotes itself, and
+        // resolves the path against codeBase.
+        resolve_url_path(token, codeBase);
+        url = Utf8ToUnicode(token);
+    }
+    isLocal = is_local;
+    return true;
+}
+
+// Parses a "@font-face { ... }" block, str positioned right after the opening '{'.
+// Always advances str past the closing '}' (or to the end of input on malformed CSS).
+// Registers the font with the document as a side effect; does not produce a
+// css_style_rec_t or otherwise affect the stylesheet's rule list (see
+// FONTFACE_PARSER_REFACTOR.md, "@font-face is not a stylesheet rule in the usual sense").
+static void parse_font_face_rule( const char * &str, lxmlDocBase * doc, lString32 codeBase, LVStyleSheet * stylesheet )
+{
+    lString8 family;
+    int weight = 400;
+    bool italic = false;
+    int width = css_fwd_normal;
+    lString32 url;
+    bool isLocal = false;
+    bool haveSrc = false;
+
+    skip_spaces(str);
+    while ( *str && *str != '}' ) {
+        int descriptor = parse_fontface_descriptor_name(str);
+        if ( descriptor < 0 ) {
+            // Unknown descriptor, or malformed text: skip to next property or end of block
+            next_property(str);
+            continue;
+        }
+        switch ( (css_fontface_descriptor_code)descriptor ) {
+            case cssff_font_family:
+                {
+                    lString8Collection list;
+                    int processed = splitPropertyValueList( str, list );
+                    str += processed;
+                    if ( list.length() )
+                        family = list[0];
+                }
+                break;
+            case cssff_font_weight:
+                {
+                    // Per spec, @font-face's font-weight descriptor only accepts
+                    // normal | bold | <number>: "bolder"/"lighter" are relative to
+                    // a parent that doesn't exist here, so are invalid and ignored
+                    // (weight keeps its current/default value, as for any other
+                    // invalid descriptor value).
+                    int kw = parse_name( str, css_fw_kw_names, -1 );
+                    if ( kw >= 0 ) {
+                        lUInt16 fw_val = css_fw_kw_vals[kw];
+                        if ( fw_val == css_fw_bold )
+                            weight = 700;
+                        else if ( fw_val == css_fw_normal )
+                            weight = 400;
+                    }
+                    else {
+                        // Plain <number>, no unit: same handling as cssd_font_weight above,
+                        // since the descriptor also accepts fractional weights (e.g. 401.5).
+                        css_length_t num_val;
+                        if ( parse_number_value( str, num_val, false, false, false, false, false, true )
+                                && num_val.type == css_val_unspecified ) {
+                            int num = (num_val.value + 128) >> 8; // round to nearest integer
+                            if ( num < 1 )    num = 1;
+                            if ( num > 1000 ) num = 1000;
+                            weight = num;
+                        }
+                    }
+                }
+                break;
+            case cssff_font_style:
+                {
+                    int n = parse_name( str, css_fs_names, -1 );
+                    italic = ( n == css_fs_italic || n == css_fs_oblique );
+                }
+                break;
+            case cssff_font_width:
+            case cssff_font_stretch:
+                // Single value only, no range.
+                // 'auto' is valid for this descriptor only, not for the font-width
+                // property, so it's handled here rather than in parse_font_width_value().
+                if ( substr_icompare("auto", str) )
+                    width = css_fwd_normal;
+                else
+                    parse_font_width_value(str, width);
+                break;
+            case cssff_src:
+                {
+                    lString8 value = extract_fontface_value(str);
+                    lString32 srcUrl;
+                    bool srcIsLocal;
+                    if ( !haveSrc && parse_fontface_src_value(value, codeBase, srcUrl, srcIsLocal) ) {
+                        url = srcUrl;
+                        isLocal = srcIsLocal;
+                        haveSrc = true;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+        next_property(str); // consumes ';', or stops at '}'
+    }
+    if ( *str == '}' )
+        str++;
+
+    if ( doc && haveSrc && !family.empty() ) {
+        ((ldomDocument *)doc)->registerFontFace(url, family, weight, width, italic, isLocal);
+        if ( stylesheet )
+            stylesheet->addFontFaceDecl(url, family, weight, width, italic, isLocal);
+    }
+}
+
+static const char * css_va_names[] =
 {
     "", // css_va_inherit
     "baseline", 
@@ -3002,33 +3359,136 @@ static const char * css_bg_repeat_names[]={
         "no-repeat",
         NULL
 };
-//background position names
-static const char * css_bg_position_names[]={
-        "left top", // 0
-        "left center",
-        "left bottom",
-        "right top",
-        "right center",
-        "right bottom",
-        "center top",
-        "center center",
-        "center bottom", // 8
-        "top left", // 9
-        "center left",
-        "bottom left",
-        "top right",
-        "center right",
-        "bottom right",
-        "top center",
-        "center center",
-        "bottom center", // 17
-        "center", // 18
-        "left",
-        "right",
-        "top",
-        "bottom", // 22
-        NULL
+// background-position: https://developer.mozilla.org/en-US/docs/Web/CSS/background-position
+// Each of the (up to 2) components can be a keyword (left/right/top/bottom/center)
+// or a <percentage>/<length>. Below are helpers to parse that mix, used by both
+// the standalone background-position property and the background shorthand.
+enum {
+    bg_pos_none = -1,
+    bg_pos_left = 0,
+    bg_pos_right,
+    bg_pos_top,
+    bg_pos_bottom,
+    bg_pos_center,
+    bg_pos_length
 };
+
+// Parses a single <bg-position> component at *decl (a keyword, or a
+// <percentage>/<length> via parse_number_value()). Returns one of the
+// bg_pos_* constants above (length_val is only meaningful for bg_pos_length),
+// or bg_pos_none (and leaves decl untouched, besides skipped spaces) if nothing
+// recognizable is found there.
+static int parse_bg_position_token( const char * & decl, css_length_t & length_val ) {
+    skip_spaces(decl);
+    if ( substr_icompare( "left", decl ) )   return bg_pos_left;
+    if ( substr_icompare( "right", decl ) )  return bg_pos_right;
+    if ( substr_icompare( "top", decl ) )    return bg_pos_top;
+    if ( substr_icompare( "bottom", decl ) ) return bg_pos_bottom;
+    if ( substr_icompare( "center", decl ) ) return bg_pos_center;
+    // accept percent and (positive or negative) length units
+    if ( parse_number_value( decl, length_val, true, true, false, false, false, false, false, false, false, false ) )
+        return bg_pos_length;
+    return bg_pos_none;
+}
+
+// Resolves a parsed component (keyword or length) to its css_length_t value.
+static css_length_t bg_position_component_value( int kw, const css_length_t & length_val ) {
+    switch (kw) {
+        case bg_pos_left:
+        case bg_pos_top:
+            return css_length_t(css_val_percent, 0);
+        case bg_pos_right:
+        case bg_pos_bottom:
+            return css_length_t(css_val_percent, 100 << 8);
+        case bg_pos_center:
+            return css_length_t(css_val_percent, 50 << 8);
+        default: // bg_pos_length
+            return length_val;
+    }
+}
+
+static inline bool bg_pos_is_h_keyword( int kw ) { return kw==bg_pos_left || kw==bg_pos_right || kw==bg_pos_center; }
+static inline bool bg_pos_is_v_keyword( int kw ) { return kw==bg_pos_top  || kw==bg_pos_bottom || kw==bg_pos_center; }
+
+// Parses a full <bg-position> value (1 or 2 components, keywords and/or
+// <percentage>/<length>) from *decl into pos[0] (horizontal) and pos[1]
+// (vertical). Returns false, without touching decl or pos, if the value
+// at *decl isn't a valid 1- or 2-value <bg-position>.
+// Note: this does not implement the CSS3 4-value edge-offset syntax
+// (eg. "right 10px bottom 20px").
+static bool parse_bg_position_value( const char * & decl, css_length_t pos[2] ) {
+    const char * decl_save = decl;
+    css_length_t val[2];
+    int kw[2] = { bg_pos_none, bg_pos_none };
+    int count = 0;
+    for ( ; count < 2; count++ ) {
+        int k = parse_bg_position_token(decl, val[count]);
+        if ( k == bg_pos_none )
+            break;
+        kw[count] = k;
+    }
+    if ( count == 0 ) {
+        decl = decl_save;
+        return false;
+    }
+    if ( count == 1 ) {
+        // A lone "top"/"bottom" sets the vertical component (horizontal
+        // defaults to center); anything else (including a lone "left"/"right",
+        // or a lone percentage/length) sets the horizontal component
+        // (vertical defaults to center).
+        if ( kw[0] == bg_pos_top || kw[0] == bg_pos_bottom ) {
+            pos[0] = css_length_t(css_val_percent, 50 << 8);
+            pos[1] = bg_position_component_value(kw[0], val[0]);
+        }
+        else {
+            pos[0] = bg_position_component_value(kw[0], val[0]);
+            pos[1] = css_length_t(css_val_percent, 50 << 8);
+        }
+        return true;
+    }
+    // Two components: per the <bg-position> grammar (ignoring the 4-value
+    // edge-offset form, out of scope here), a pair is valid in one of two
+    // ways:
+    //  - strict (horizontal, vertical) order: the 1st component is
+    //    left/center/right/<percentage-or-length>, and the 2nd is
+    //    top/center/bottom/<percentage-or-length> (this is what accepts a
+    //    bare number, eg. "left 25%", "75% top", "right 10px");
+    //  - a reordered keyword-only pair (no bare numbers): one of
+    //    {left,center,right} and one of {top,center,bottom}, in either
+    //    order (eg. "top right" meaning the same as "right top").
+    // Anything else -- an axis clash like "top bottom"/"left right", or a
+    // bare number paired with a mismatched keyword like "top 10px"/
+    // "10px left" -- is invalid.
+    bool valid;
+    if ( kw[0] != bg_pos_top && kw[0] != bg_pos_bottom && kw[1] != bg_pos_left && kw[1] != bg_pos_right ) {
+        pos[0] = bg_position_component_value(kw[0], val[0]);
+        pos[1] = bg_position_component_value(kw[1], val[1]);
+        valid = true;
+    }
+    else if ( kw[0] != bg_pos_length && kw[1] != bg_pos_length &&
+              bg_pos_is_h_keyword(kw[1]) && bg_pos_is_v_keyword(kw[0]) ) {
+        pos[0] = bg_position_component_value(kw[1], val[1]);
+        pos[1] = bg_position_component_value(kw[0], val[0]);
+        valid = true;
+    }
+    else {
+        valid = false;
+    }
+    if ( valid ) {
+        // A 3rd bg-position-like token right after a valid pair means this
+        // is (or was meant to be) the CSS3 4-value edge-offset form (eg.
+        // "right 10px bottom 20px", or even just "right 10px top"), which
+        // isn't supported (see note above). Reject the whole value rather
+        // than silently keeping only its first two components, which would
+        // resolve to an incorrect position.
+        const char * after = decl;
+        css_length_t dummy;
+        if ( parse_bg_position_token(after, dummy) == bg_pos_none )
+            return true;
+    }
+    decl = decl_save;
+    return false;
+}
 
 //border-collpase names
 static const char * css_bc_names[]={
@@ -3661,7 +4121,33 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                 prop_code = cssd_text_decoration;
                 // (Not default-inherited per specs, but inherited by our implementation)
                 IF_g_SET_n_AND_break(true, css_td_inherit, css_td_none)
-                n = parse_name( decl, css_td_names, -1 );
+                {
+                    css_text_decoration_t text_decoration = css_td_none;
+                    bool has_value = false;
+                    while ( *decl && *decl != ';' && *decl != stop_char ) {
+                        if ( parse_important(decl) ) {
+                            parsed_important = IMPORTANT_DECL_SET;
+                            break;
+                        }
+                        int keyword = parse_name( decl, css_td_names, -1 );
+                        if ( keyword < 1 ) {
+                            // This shorthand also accepts color, style and thickness values that
+                            // we don't support. Skip these whole value tokens so we can still
+                            // honor any line keywords we do support in the same declaration.
+                            if ( !next_token(decl, stop_char) ) {
+                                break;
+                            }
+                            continue;
+                        }
+                        has_value = true;
+                        if ( keyword > 1 ) {
+                            css_text_decoration_t keyword_mask = (css_text_decoration_t)(1 << (keyword - 1));
+                            text_decoration = (text_decoration & ~css_td_none) | keyword_mask;
+                        }
+                        skip_spaces( decl );
+                    }
+                    n = has_value ? text_decoration : -1;
+                }
                 break;
             case cssd_text_transform:
                 IF_g_SET_n_AND_break(true, css_tt_inherit, css_tt_none)
@@ -3893,8 +4379,45 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                 n = parse_name( decl, css_fs_names, -1 );
                 break;
             case cssd_font_weight:
-                IF_g_SET_n_AND_break(true, css_fw_inherit, css_fw_400)
-                n = parse_name( decl, css_fw_names, -1 );
+                {
+                    lUInt16 fw_val;
+                    if ( g >= 0 ) {
+                        fw_val = (g != css_g_initial) ? css_fw_inherit : 400;
+                    }
+                    else {
+                        int kw = parse_name( decl, css_fw_kw_names, -1 );
+                        if ( kw >= 0 ) {
+                            fw_val = css_fw_kw_vals[kw];
+                        }
+                        else {
+                            // Plain <number>, no unit: accept_unspecified=true lets parse_number_value()
+                            // parse a bare number, but it will also happily attach a unit suffix (em, px...)
+                            // if one follows, so we must check value.type is still css_val_unspecified.
+                            css_length_t num_val;
+                            if ( !parse_number_value( decl, num_val, false, false, false, false, false, true ) )
+                                break;
+                            if ( num_val.type != css_val_unspecified )
+                                break;
+                            int num = (num_val.value + 128) >> 8; // round to nearest integer
+                            if ( num < 1 )    num = 1;
+                            if ( num > 1000 ) num = 1000;
+                            fw_val = (lUInt16)num;
+                        }
+                    }
+                    buf << (lUInt32)(prop_code | importance | parsed_important | parse_important(decl));
+                    buf << (lUInt32)fw_val;
+                    // don't set n — skip generic n!=-1 push
+                }
+                break;
+            case cssd_font_width:
+            case cssd_font_width2:
+                prop_code = cssd_font_width;
+                IF_g_SET_n_AND_break(true, css_fwd_inherit, css_fwd_normal)
+                parse_font_width_value( decl, n ); // leaves n == -1 if invalid
+                break;
+            case cssd_font_optical_sizing:
+                IF_g_SET_n_AND_break(true, css_fos_inherit, css_fos_auto)
+                n = parse_name( decl, css_fos_names, -1 );
                 break;
             case cssd_font_features: // font-feature-settings
                 // Not (yet) implemented.
@@ -3919,12 +4442,14 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
             case cssd_font_variant_numeric:
             case cssd_font_variant_east_asian:
             case cssd_font_variant_alternates:
-                // 'initial', like 'normal' and 'none', when used on the specific properties,
-                // will unfortunately reset all the others.
-                IF_g_PUSH_LENGTH_AND_break(1, true, css_val_unspecified, 0);
+                // Not using IF_g_PUSH_LENGTH_AND_break() here, as cssd_font_features records
+                // carry an extra 3rd word (reset_mask, see below) that this macro doesn't know
+                // how to emit.
                 {
                     // https://drafts.csswg.org/css-fonts-3/#propdef-font-variant
                     // https://developer.mozilla.org/en-US/docs/Web/CSS/font-variant
+                    // Which of the font_features sub-ranges this specific longhand (or the full
+                    // shorthand) owns.
                     bool parse_ligatures =  prop_code == cssd_font_variant || prop_code == cssd_font_variant_ligatures
                                                                            || prop_code == cssd_font_variant_ligatures2;
                     bool parse_caps =       prop_code == cssd_font_variant || prop_code == cssd_font_variant_caps;
@@ -3932,8 +4457,38 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                     bool parse_numeric =    prop_code == cssd_font_variant || prop_code == cssd_font_variant_numeric;
                     bool parse_eastasian =  prop_code == cssd_font_variant || prop_code == cssd_font_variant_east_asian;
                     bool parse_alternates = prop_code == cssd_font_variant || prop_code == cssd_font_variant_alternates;
-                    // All values are mapped into a single style->font_features 31 bits bitmap
-                    prop_code = cssd_font_features;
+                    // All values are mapped into a single style->font_features 31 bits bitmap.
+                    // reset_mask tracks which bits this specific longhand (or the full shorthand)
+                    // is allowed to affect, so that eg. "font-variant-alternates: normal" only
+                    // clears the alternates bit and doesn't wipe out a "small-caps" bit set by
+                    // another declaration (possibly the font-variant shorthand) in the same rule.
+                    int reset_mask = (parse_ligatures  ? LFNT_OT_FEATURES_MASK_LIGATURES  : 0)
+                                   | (parse_alternates ? LFNT_OT_FEATURES_MASK_ALTERNATES : 0)
+                                   | (parse_caps       ? LFNT_OT_FEATURES_MASK_CAPS       : 0)
+                                   | (parse_position   ? LFNT_OT_FEATURES_MASK_POSITION   : 0)
+                                   | (parse_numeric    ? LFNT_OT_FEATURES_MASK_NUMERIC    : 0)
+                                   | (parse_eastasian  ? LFNT_OT_FEATURES_MASK_EASTASIAN  : 0);
+
+                    if ( g >= 0 ) {
+                        // Use cssd_font_features, which is the only one we handle in apply()..
+                        buf<<(lUInt32) (cssd_font_features | importance | parse_important(decl));
+                        if ( g != css_g_initial ) {
+                            // inherit/unset: let lvrend.cpp's inheritance merge handle it
+                            buf<<(lUInt32) css_val_inherited;
+                            buf<<(lUInt32) 0;
+                            buf<<(lUInt32) 0; // reset_mask unused for the inherited marker
+                        }
+                        else {
+                            // 'initial' resets this property to its initial value ('normal'),
+                            // same as an explicit "normal"/"none" named value would -- so reuse
+                            // the same reset_mask, resetting only the bits this specific longhand
+                            // (or, for the shorthand, all of them) owns.
+                            buf<<(lUInt32) css_val_unspecified;
+                            buf<<(lUInt32) 0;
+                            buf<<(lUInt32) reset_mask;
+                        }
+                        break;
+                    }
                     int features = 0; // "normal" = no extra feature
                     int nb_parsed = 0;
                     int nb_invalid = 0;
@@ -3994,9 +4549,10 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                         skip_spaces( decl );
                     }
                     if ( nb_parsed - nb_invalid > 0 ) { // at least one valid named value seen
-                        buf<<(lUInt32) (prop_code | importance | parsed_important);
+                        buf<<(lUInt32) (cssd_font_features | importance | parsed_important);
                         buf<<(lUInt32) css_val_unspecified; // len.type
                         buf<<(lUInt32) features; // len.value
+                        buf<<(lUInt32) reset_mask; // bits this declaration is allowed to clear/set
                         // css_val_unspecified just says this value has no unit
                         // For cssd_font_features, it actually means there is a value specified.
                         // The default of (css_val_inherited, 0) is what means there was no
@@ -4041,6 +4597,104 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                     }
                     else {
                         decl = orig_pos; // revert any decl++
+                    }
+                }
+                break;
+            case cssd_initial_letter:
+            case cssd_initial_letter2:
+                {
+                    css_length_t initial_letter(css_val_unspecified, css_generic_normal);
+                    if ( g >= 0 ) {
+                        if ( g == css_g_inherit ) {
+                            initial_letter = css_length_t(css_val_inherited, 0);
+                        }
+                        buf<<(lUInt32) (prop_code | importance | parse_important(decl));
+                        buf<<(lUInt32)initial_letter.type;
+                        buf<<initial_letter.value;
+                        break;
+                    }
+                    css_length_t size_num;
+                    const char * orig_pos = decl;
+                    enum initial_letter_keyword_t {
+                        initial_letter_keyword_none,
+                        initial_letter_keyword_drop,
+                        initial_letter_keyword_raise
+                    };
+                    initial_letter_keyword_t keyword = initial_letter_keyword_none;
+                    int sink = 0;
+                    skip_spaces( decl );
+                    if ( substr_icompare( "drop", decl ) ) {
+                        keyword = initial_letter_keyword_drop;
+                        skip_spaces( decl );
+                    }
+                    else if ( substr_icompare( "raise", decl ) ) {
+                        keyword = initial_letter_keyword_raise;
+                        skip_spaces( decl );
+                    }
+                    if ( parse_number_value( decl, size_num, false, false, false, false, true, true ) ) {
+                        if ( size_num.type == css_val_unspecified && size_num.value == css_generic_normal ) {
+                            initial_letter = css_length_t(css_val_unspecified, css_generic_normal);
+                        }
+                        else if ( size_num.type == css_val_unspecified
+                                && size_num.value >= 256
+                                && size_num.value <= 0x007FFFFF ) {
+                            // Normalize omitted sink to Edge's effective ceil(size) behavior
+                            // so layout code only needs to handle one packed size/sink form.
+                            int default_sink = (size_num.value + 255) >> 8;
+                            if ( default_sink > 255 ) {
+                                decl = orig_pos;
+                                break;
+                            }
+                            const char * before_sink = decl;
+                            skip_spaces( decl );
+                            if ( keyword == initial_letter_keyword_none ) {
+                                if ( substr_icompare( "drop", decl ) ) {
+                                    keyword = initial_letter_keyword_drop;
+                                }
+                                else if ( substr_icompare( "raise", decl ) ) {
+                                    keyword = initial_letter_keyword_raise;
+                                }
+                                else {
+                                    css_length_t sink_num;
+                                    if ( parse_number_value( decl, sink_num, false, false, false, false, false, true ) ) {
+                                        if ( sink_num.type == css_val_unspecified
+                                                && sink_num.value >= 256
+                                                && sink_num.value <= (255 << 8)
+                                                && (sink_num.value & 0xFF) == 0 ) {
+                                            sink = sink_num.value >> 8;
+                                        }
+                                        else {
+                                            decl = orig_pos;
+                                            break;
+                                        }
+                                    }
+                                    else {
+                                        decl = before_sink;
+                                    }
+                                }
+                            }
+                            else if ( *decl && *decl != ';' && *decl != '}' && *decl != '!' ) {
+                                decl = orig_pos;
+                                break;
+                            }
+                            if ( sink == 0 ) {
+                                sink = keyword == initial_letter_keyword_raise ? 1 : default_sink;
+                            }
+                        }
+                        else {
+                            decl = orig_pos;
+                            break;
+                        }
+                        if ( size_num.type != css_val_unspecified || size_num.value != css_generic_normal ) {
+                            initial_letter = css_length_t(css_val_unspecified,
+                                    (size_num.value << 8) | (sink & 0xFF));
+                        }
+                        buf<<(lUInt32) (prop_code | importance | parse_important(decl));
+                        buf<<(lUInt32)initial_letter.type;
+                        buf<<initial_letter.value;
+                    }
+                    else {
+                        decl = orig_pos;
                     }
                 }
                 break;
@@ -4459,17 +5113,16 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                 n = parse_name( decl, css_bg_repeat_names, -1 );
                 break;
             case cssd_background_position:
-                IF_g_SET_n_AND_break(false, css_background_p_inherit, css_background_left_top);
-                n = parse_name( decl, css_bg_position_names, -1 );
-                // Only values between 0 and 8 will be checked by the background drawing code
-                if ( n>8 ) {
-                    if ( n<18 ) n=n-9;       // "top left" = "left top"
-                    else if ( n==18 ) n=7;   // "center" = "center center"
-                    else if ( n==19 ) n=1;   // "left" = "left center"
-                    else if ( n==20 ) n=4;   // "right" = "right center"
-                    else if ( n==21 ) n=6;   // "top" = "center top"
-                    else if ( n==22 ) n=8;   // "bottom" = "center bottom"
-                    else n=0;                // should not happen, but be "left top"
+                {
+                    IF_g_PUSH_LENGTH_AND_break(2, false, css_val_percent, 0);
+                    css_length_t pos[2];
+                    if ( parse_bg_position_value( decl, pos ) ) {
+                        buf<<(lUInt32) (prop_code | importance | parse_important(decl));
+                        for (int i = 0; i < 2; i++) {
+                            buf<<(lUInt32) pos[i].type;
+                            buf<<(lUInt32) pos[i].value;
+                        }
+                    }
                 }
                 break;
             case cssd_background:
@@ -4488,7 +5141,18 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                         buf<<(lUInt32) (cssd_background_repeat | importance | parsed_important);
                         buf<<(lUInt32) (g == css_g_inherit ? css_background_r_inherit : css_background_repeat);
                         buf<<(lUInt32) (cssd_background_position | importance | parsed_important);
-                        buf<<(lUInt32) (g == css_g_inherit ? css_background_p_inherit : css_background_left_top);
+                        if ( g == css_g_inherit ) {
+                            buf<<(lUInt32) css_val_inherited;
+                            buf<<(lUInt32) 0;
+                            buf<<(lUInt32) css_val_inherited;
+                            buf<<(lUInt32) 0;
+                        }
+                        else {
+                            buf<<(lUInt32) css_val_percent;
+                            buf<<(lUInt32) 0;
+                            buf<<(lUInt32) css_val_percent;
+                            buf<<(lUInt32) 0;
+                        }
                         buf<<(lUInt32) (cssd_background_color | importance | parsed_important);
                         if ( g == css_g_inherit ) {
                             buf<<(lUInt32) css_val_inherited;
@@ -4545,19 +5209,8 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                         if( repeat != -1 ) {
                             skip_spaces(decl);
                         }
-                        int position = parse_name( decl, css_bg_position_names, -1 );
-                        if ( position != -1 ) {
-                            // Only values between 0 and 8 will be checked by the background drawing code
-                            if ( position>8 ) {
-                                if ( position<18 ) position -= 9;    // "top left" = "left top"
-                                else if ( position==18 ) position=7; // "center" = "center center"
-                                else if ( position==19 ) position=1; // "left" = "left center"
-                                else if ( position==20 ) position=4; // "right" = "right center"
-                                else if ( position==21 ) position=6; // "top" = "center top"
-                                else if ( position==22 ) position=8; // "bottom" = "center bottom"
-                                else position = 0; // should not happen, but be "left top"
-                            }
-                        }
+                        css_length_t position[2];
+                        bool has_position = parse_bg_position_value( decl, position );
                         if( repeat == -1 ) { // Try parsing repeat after position
                             skip_spaces(decl);
                             repeat = parse_name( decl, css_bg_repeat_names, -1 );
@@ -4571,9 +5224,12 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                             buf<<(lUInt32) (cssd_background_repeat | importance | parsed_important);
                             buf<<(lUInt32) repeat;
                         }
-                        if (position != -1) {
+                        if (has_position) {
                             buf<<(lUInt32) (cssd_background_position | importance | parsed_important);
-                            buf<<(lUInt32) position;
+                            for (int i = 0; i < 2; i++) {
+                                buf<<(lUInt32) position[i].type;
+                                buf<<(lUInt32) position[i].value;
+                            }
                         }
                     }
                     else { // no url, only color
@@ -4619,6 +5275,77 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
                     }
                 }
                 break;
+
+            // Border radius: shorthand and per-corner, support percentages and optional '/'
+            // (horizontal / vertical radii) for elliptical corners.
+            case cssd_border_radius:
+                IF_g_PUSH_LENGTH_AND_break(8, false, css_val_screen_px, 0);
+                {
+                    // Parse horizontal radii list (1-4 values)
+                    css_length_t h[4];
+                    int hcount = 0;
+                    for (int i=0; i<4; i++) {
+                        css_length_t len;
+                        if (!parse_number_value( decl, len, true ))
+                            break;
+                        h[hcount++] = len;
+                        skip_spaces(decl);
+                    }
+                    if (hcount == 0)
+                        break; // nothing parsed
+                    // Expand 1->4 like other shorthands (TL, TR, BR, BL)
+                    switch (hcount) { case 1: h[1]=h[0]; /*fallthrough*/ case 2: h[2]=h[0]; /*fallthrough*/ case 3: h[3]=h[1]; }
+                    // Optional vertical part after '/'
+                    css_length_t v[4];
+                    int vcount = 0;
+                    skip_spaces(decl);
+                    if (*decl == '/') {
+                        decl++; // consume '/'
+                        skip_spaces(decl);
+                        for (int i=0; i<4; i++) {
+                            css_length_t len;
+                            if (!parse_number_value( decl, len, true ))
+                                break;
+                            v[vcount++] = len;
+                            skip_spaces(decl);
+                        }
+                        if (vcount == 0)
+                            break; // '/' present but no values: ignore whole decl
+                        switch (vcount) { case 1: v[1]=v[0]; /*fallthrough*/ case 2: v[2]=v[0]; /*fallthrough*/ case 3: v[3]=v[1]; }
+                    } else {
+                        // No vertical list: vertical radii = horizontal radii
+                        for (int i=0; i<4; i++) v[i] = h[i];
+                    }
+                    // Emit 8 values (TL, TR, BR, BL) h then v
+                    buf<<(lUInt32) (prop_code | importance | parse_important(decl));
+                    for (int i=0; i<4; i++) { buf<<(lUInt32) h[i].type; buf<<(lUInt32) h[i].value; }
+                    for (int i=0; i<4; i++) { buf<<(lUInt32) v[i].type; buf<<(lUInt32) v[i].value; }
+                }
+                break;
+            case cssd_border_top_left_radius:
+            case cssd_border_top_right_radius:
+            case cssd_border_bottom_right_radius:
+            case cssd_border_bottom_left_radius:
+                IF_g_PUSH_LENGTH_AND_break(2, false, css_val_screen_px, 0);
+                {
+                    // Individual corner: accepts 1 or 2 values (h [ '/' v ])
+                    css_length_t h, v;
+                    if (!parse_number_value( decl, h, true ))
+                        break;
+                    skip_spaces(decl);
+                    if (*decl == '/') {
+                        decl++; skip_spaces(decl);
+                        if (!parse_number_value( decl, v, true ))
+                            break;
+                    } else {
+                        v = h; // single value => same for vertical
+                    }
+                    buf<<(lUInt32) (prop_code | importance | parse_important(decl));
+                    buf<<(lUInt32) h.type; buf<<(lUInt32) h.value;
+                    buf<<(lUInt32) v.type; buf<<(lUInt32) v.value;
+                }
+                break;
+
             case cssd_border_spacing:
                 IF_g_PUSH_LENGTH_AND_break(2, true, css_val_screen_px, 0);
                 {
@@ -4744,7 +5471,7 @@ bool LVCssDeclaration::parse( const char * &decl, bool higher_importance, lxmlDo
             if ( *decl == '@' ) {
                 // Unless it's an atrule (ie. "@top-left {}" inside "@page {}"),
                 // and we need to parse or skip it properly
-                parse_or_skip_at_rule(decl, doc);
+                parse_or_skip_at_rule(decl, doc, codeBase);
                 // This will have properly skipped any closing ';' or '}' - the latter
                 // does not require a followup ';', so avoid skipping what follows it
                 skip_to_next_property = false;
@@ -5146,6 +5873,46 @@ void LVCssDeclaration::apply( css_style_rec_t * style, const ldomNode * node ) c
         prop_code = prop_code & IMPORTANT_DECL_REMOVE;
         switch (prop_code)
         {
+        case cssd_border_radius:
+            {
+                // 8 lengths encoded: h[0..3], v[0..3]
+                css_length_t len;
+                for (int i=0;i<4;i++) { len = read_length(p); style->Apply( len, &style->border_radius_h[i], (css_style_rec_important_bit)(imp_bit_border_radius_tl_h + i*2), is_important ); }
+                for (int i=0;i<4;i++) { len = read_length(p); style->Apply( len, &style->border_radius_v[i], (css_style_rec_important_bit)(imp_bit_border_radius_tl_v + i*2), is_important ); }
+            }
+            break;
+        case cssd_border_top_left_radius:
+            {
+                css_length_t h = read_length(p);
+                css_length_t v = read_length(p);
+                style->Apply( h, &style->border_radius_h[0], imp_bit_border_radius_tl_h, is_important );
+                style->Apply( v, &style->border_radius_v[0], imp_bit_border_radius_tl_v, is_important );
+            }
+            break;
+        case cssd_border_top_right_radius:
+            {
+                css_length_t h = read_length(p);
+                css_length_t v = read_length(p);
+                style->Apply( h, &style->border_radius_h[1], imp_bit_border_radius_tr_h, is_important );
+                style->Apply( v, &style->border_radius_v[1], imp_bit_border_radius_tr_v, is_important );
+            }
+            break;
+        case cssd_border_bottom_right_radius:
+            {
+                css_length_t h = read_length(p);
+                css_length_t v = read_length(p);
+                style->Apply( h, &style->border_radius_h[2], imp_bit_border_radius_br_h, is_important );
+                style->Apply( v, &style->border_radius_v[2], imp_bit_border_radius_br_v, is_important );
+            }
+            break;
+        case cssd_border_bottom_left_radius:
+            {
+                css_length_t h = read_length(p);
+                css_length_t v = read_length(p);
+                style->Apply( h, &style->border_radius_h[3], imp_bit_border_radius_bl_h, is_important );
+                style->Apply( v, &style->border_radius_v[3], imp_bit_border_radius_bl_v, is_important );
+            }
+            break;
         case cssd_display:
             style->Apply( (css_display_t) *p++, &style->display, imp_bit_display, is_important );
             break;
@@ -5214,11 +5981,19 @@ void LVCssDeclaration::apply( css_style_rec_t * style, const ldomNode * node ) c
             style->flags |= STYLE_REC_FLAG_INHERITABLE_APPLIED;
             break;
         case cssd_font_weight:
-            style->Apply( (css_font_weight_t) *p++, &style->font_weight, imp_bit_font_weight, is_important );
+            style->Apply( (lUInt16) *p++, &style->font_weight, imp_bit_font_weight, is_important );
             style->flags |= STYLE_REC_FLAG_INHERITABLE_APPLIED;
             break;
         case cssd_font_size:
             style->Apply( read_length(p), &style->font_size, imp_bit_font_size, is_important );
+            style->flags |= STYLE_REC_FLAG_INHERITABLE_APPLIED;
+            break;
+        case cssd_font_width:
+            style->Apply( (lUInt16) *p++, &style->font_width, imp_bit_font_width, is_important );
+            style->flags |= STYLE_REC_FLAG_INHERITABLE_APPLIED;
+            break;
+        case cssd_font_optical_sizing:
+            style->Apply( (css_font_optical_sizing_t) *p++, &style->font_optical_sizing, imp_bit_font_optical_sizing, is_important );
             style->flags |= STYLE_REC_FLAG_INHERITABLE_APPLIED;
             break;
         case cssd_font_features:
@@ -5226,12 +6001,20 @@ void LVCssDeclaration::apply( css_style_rec_t * style, const ldomNode * node ) c
             // (while still ensuring !important).
             {
                 css_length_t font_features = read_length(p);
-                if ( font_features.value == 0 && font_features.type == css_val_unspecified ) {
-                    // except if "font-variant: normal/none", which resets all previously set bits
+                lUInt32 reset_mask = (lUInt32) *p++;
+                if ( font_features.type == css_val_inherited ) {
+                    // "inherit"/"unset": fully reset to the inherited marker (a plain
+                    // assignment, not a bitmap-OR), discarding any bits a lower-specificity
+                    // declaration may have already set on this same node, so the merge in
+                    // lvrend.cpp starts purely from the parent's value, as the property
+                    // being explicitly inherited implies.
                     style->Apply( font_features, &style->font_features, imp_bit_font_features, is_important );
                 }
                 else {
-                    style->ApplyAsBitmapOr( font_features, &style->font_features, imp_bit_font_features, is_important );
+                    // Only clear/set the bits owned by the longhand (or shorthand) that produced
+                    // this declaration (reset_mask), so a "font-variant-xxx: normal" doesn't wipe
+                    // out bits set by another font-variant-* property in the same rule.
+                    style->ApplyAsBitmapMaskedOr( font_features, reset_mask, &style->font_features, imp_bit_font_features, is_important );
                 }
                 style->flags |= STYLE_REC_FLAG_INHERITABLE_APPLIED;
             }
@@ -5239,6 +6022,10 @@ void LVCssDeclaration::apply( css_style_rec_t * style, const ldomNode * node ) c
         case cssd_text_indent:
             style->Apply( read_length(p), &style->text_indent, imp_bit_text_indent, is_important );
             style->flags |= STYLE_REC_FLAG_INHERITABLE_APPLIED;
+            break;
+        case cssd_initial_letter:
+        case cssd_initial_letter2:
+            style->Apply( read_length(p), &style->initial_letter, imp_bit_initial_letter, is_important );
             break;
         case cssd_line_height:
             style->Apply( read_length(p), &style->line_height, imp_bit_line_height, is_important );
@@ -5378,7 +6165,8 @@ void LVCssDeclaration::apply( css_style_rec_t * style, const ldomNode * node ) c
             style->Apply( (css_background_repeat_value_t) *p++, &style->background_repeat, imp_bit_background_repeat, is_important );
             break;
         case cssd_background_position:
-            style->Apply( (css_background_position_value_t) *p++, &style->background_position, imp_bit_background_position, is_important );
+            style->Apply( read_length(p), &style->background_position[0], imp_bit_background_position_x, is_important );
+            style->Apply( read_length(p), &style->background_position[1], imp_bit_background_position_y, is_important );
             break;
         case cssd_background_size:
             style->Apply( read_length(p), &style->background_size[0], imp_bit_background_size_h, is_important );
@@ -5817,6 +6605,56 @@ bool LVCssSelectorRule::quickClassCheck(const lUInt32 *classHashes, size_t size)
     return false;
 }
 
+static bool getOriginalFragmentAttributeValue(const ldomNode *node, lUInt16 attrid, lString32 &original_value) {
+    // EPUB/CHM documents are merged into a single DOM, and ldomDocumentFragmentWriter
+    // rewrites some attributes with a "_doc_fragment_N_ " prefix so they stay unique.
+    // CSS selectors should still be able to target the original source value, so we
+    // recover it here when the stored DOM value clearly comes from that rewrite.
+    if (attrid == attr_id || attrid == attr_name) {
+        lString32 value = node->getAttributeValue(attrid);
+        if (!value.startsWith(U"_doc_fragment_"))
+            return false;
+        int sep = value.pos(lString32(" "));
+        if (sep <= 0 || sep + 1 >= value.length())
+            return false;
+        if (value[sep - 1] != U'_')
+            return false;
+        original_value = value.substr(sep + 1, value.length() - sep - 1);
+        return true;
+    }
+    if (attrid == attr_href || attrid == attr_src || attrid == attr_data) {
+        lString32 value = node->getAttributeValue(attrid);
+        if (!value.startsWith(U"#_doc_fragment_"))
+            return false;
+        int sep = value.pos(lString32(" "));
+        if (sep <= 1 || sep + 1 > value.length())
+            return false;
+        if (value[sep - 1] != U'_')
+            return false;
+        lString32 doc_fragment_id;
+        const ldomNode *parent = node;
+        while (parent) {
+            if (parent->getNodeId() == el_DocFragment) {
+                doc_fragment_id = parent->getAttributeValue(attr_id);
+                break;
+            }
+            parent = parent->getParentNode();
+        }
+        if (doc_fragment_id.empty())
+            return false;
+        // Cross-fragment links lose their original path when imported into the
+        // single DOM, so only recover the original "#id" for same-fragment refs.
+        lString32 same_fragment_prefix = lString32(U"#") + doc_fragment_id + U"_ ";
+        if (!value.startsWith(same_fragment_prefix))
+            return false;
+        original_value = lString32(U"#");
+        if (sep + 1 < value.length())
+            original_value << value.substr(sep + 1, value.length() - sep - 1);
+        return true;
+    }
+    return false;
+}
+
 bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
 {
     if (!node || node->isNull() || node->isRoot())
@@ -5949,7 +6787,16 @@ bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
             lString32 val = node->getAttributeValue(_attrid);
             if (_type == cssrt_attreq_i)
                 val.lowercase();
-            return val == _value;
+            if (val == _value)
+                return true;
+            // Retry with the pre-rewrite source value, as DocFragment import may have
+            // prefixed it with "_doc_fragment_N_ " to keep merged-DOM attributes unique.
+            lString32 original_val;
+            if ( !getOriginalFragmentAttributeValue(node, _attrid, original_val) )
+                return false;
+            if (_type == cssrt_attreq_i)
+                original_val.lowercase();
+            return original_val == _value;
         }
         break;
     case cssrt_attrhas:       // E[foo~="value"]
@@ -5969,6 +6816,20 @@ bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
             int pos;
             while ((pos = val.pos(_value, start)) >= 0) {
                 if ((pos == 0 || val[pos - 1] == ' ') && (pos + value_len == val_len || val[pos + value_len] == ' '))
+                    return true;
+                start = pos + 1;
+            }
+            // Retry with the pre-rewrite source value, as DocFragment import may have
+            // prefixed it with "_doc_fragment_N_ " to keep merged-DOM attributes unique.
+            lString32 original_val;
+            if ( !getOriginalFragmentAttributeValue(node, _attrid, original_val) )
+                return false;
+            if (_type == cssrt_attrhas_i)
+                original_val.lowercase();
+            val_len = original_val.length();
+            start = 0;
+            while ((pos = original_val.pos(_value, start)) >= 0) {
+                if ((pos == 0 || original_val[pos - 1] == ' ') && (pos + value_len == val_len || original_val[pos + value_len] == ' '))
                     return true;
                 start = pos + 1;
             }
@@ -5992,12 +6853,27 @@ bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
             if (_type == cssrt_attrstarts_i)
                 val.lowercase();
             if (value_len == val_len) {
-                return val == _value;
+                if (val == _value)
+                    return true;
             }
-            if (val[value_len] != '-')
+            else if (val[value_len] == '-' && val.substr(0, value_len) == _value) {
+                return true;
+            }
+            // Retry with the pre-rewrite source value, as DocFragment import may have
+            // prefixed it with "_doc_fragment_N_ " to keep merged-DOM attributes unique.
+            lString32 original_val;
+            if ( !getOriginalFragmentAttributeValue(node, _attrid, original_val) )
                 return false;
-            val = val.substr(0, value_len);
-            return val == _value;
+            val_len = original_val.length();
+            if (value_len > val_len)
+                return false;
+            if (_type == cssrt_attrstarts_i)
+                original_val.lowercase();
+            if (value_len == val_len)
+                return original_val == _value;
+            if (original_val[value_len] != '-')
+                return false;
+            return original_val.substr(0, value_len) == _value;
         }
         break;
     case cssrt_attrstarts:    // E[foo^="value"]
@@ -6015,7 +6891,20 @@ bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
             val = val.substr(0, value_len);
             if (_type == cssrt_attrstarts_i)
                 val.lowercase();
-            return val == _value;
+            if (val == _value)
+                return true;
+            // Retry with the pre-rewrite source value, as DocFragment import may have
+            // prefixed it with "_doc_fragment_N_ " to keep merged-DOM attributes unique.
+            lString32 original_val;
+            if ( !getOriginalFragmentAttributeValue(node, _attrid, original_val) )
+                return false;
+            val_len = original_val.length();
+            if (value_len > val_len)
+                return false;
+            original_val = original_val.substr(0, value_len);
+            if (_type == cssrt_attrstarts_i)
+                original_val.lowercase();
+            return original_val == _value;
         }
         break;
     case cssrt_attrends:    // E[foo$="value"]
@@ -6033,7 +6922,20 @@ bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
             val = val.substr(val_len-value_len, value_len);
             if (_type == cssrt_attrends_i)
                 val.lowercase();
-            return val == _value;
+            if (val == _value)
+                return true;
+            // Retry with the pre-rewrite source value, as DocFragment import may have
+            // prefixed it with "_doc_fragment_N_ " to keep merged-DOM attributes unique.
+            lString32 original_val;
+            if ( !getOriginalFragmentAttributeValue(node, _attrid, original_val) )
+                return false;
+            val_len = original_val.length();
+            if (value_len > val_len)
+                return false;
+            original_val = original_val.substr(val_len-value_len, value_len);
+            if (_type == cssrt_attrends_i)
+                original_val.lowercase();
+            return original_val == _value;
         }
         break;
     case cssrt_attrcontains:    // E[foo*="value"]
@@ -6048,7 +6950,18 @@ bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
                 return false;
             if (_type == cssrt_attrcontains_i)
                 val.lowercase();
-            return val.pos(_value, 0) >= 0;
+            if (val.pos(_value, 0) >= 0)
+                return true;
+            // Retry with the pre-rewrite source value, as DocFragment import may have
+            // prefixed it with "_doc_fragment_N_ " to keep merged-DOM attributes unique.
+            lString32 original_val;
+            if ( !getOriginalFragmentAttributeValue(node, _attrid, original_val) )
+                return false;
+            if (_value.length()>original_val.length())
+                return false;
+            if (_type == cssrt_attrcontains_i)
+                original_val.lowercase();
+            return original_val.pos(_value, 0) >= 0;
         }
         break;
     case cssrt_id:            // E#id
@@ -6056,23 +6969,12 @@ bool LVCssSelectorRule::check( const ldomNode * & node, bool allow_cache ) const
             const lString32 &val = node->getAttributeValue(attr_id);
             if ( val.empty() )
                 return false;
-            // With EPUBs and CHMs, using ldomDocumentFragmentWriter,
-            // we get the codeBasePrefix (+ a space) prepended to the
-            // original id, ie: id="_doc_fragment_7_ origId"
-            if ( !val.endsWith(_value) )
-                return false;
-            int prefix_len = val.length() - _value.length();
-            if ( prefix_len == 0 )
-                return true; // exact match (non EPUB/CHM)
-            if ( val[prefix_len - 1] != U' ' )
-                return false; // not a space, can't be a match
-            // Ensure this prefix looks enough like a codeBasePrefix so
-            // that we can consider it a match
-            if ( prefix_len >= 2 && val[prefix_len - 2] != U'_' )
-                return false; // not the trailing '_' of a "_doc_fragment_7_"
-            if ( val.startsWith(U"_doc_fragment_") )
+            if ( val == _value )
                 return true;
-            return false;
+            // Retry with the pre-rewrite source value, as DocFragment import may have
+            // prefixed id= with "_doc_fragment_N_ " to keep merged-DOM ids unique.
+            lString32 original_val;
+            return getOriginalFragmentAttributeValue(node, attr_id, original_val) && original_val == _value;
         }
         break;
     case cssrt_class:         // E.class
@@ -6488,7 +7390,7 @@ bool parse_attr_value( const char * &str, char * buf, bool &parse_trailing_i, ch
             parse_trailing_i = false;
             if (end_pos == 0) // Empty value, or some leading space: this is invalid
                 return false;
-            if (str[pos] && str[pos]==' ' && str[pos+1] && (str[pos+1]=='i' || str[pos+1]=='I')) {
+            if (str[pos]==' ' && str[pos+1] && (str[pos+1]=='i' || str[pos+1]=='I')) {
                 parse_trailing_i = true;
                 pos+=2;
             }
@@ -7113,6 +8015,8 @@ void LVStyleSheet::set(LVPtrVector<LVCssSelector> & v  )
 LVStyleSheet::LVStyleSheet( LVStyleSheet & sheet )
 :   _doc( sheet._doc )
 ,   _nested( sheet._nested )
+,   _fontFaceDecls( sheet._fontFaceDecls )
+,   _trackFontFaceDecls( sheet._trackFontFaceDecls )
 {
     set( sheet._selectors );
     _selector_count = sheet._selector_count;
@@ -7287,6 +8191,20 @@ lUInt32 LVStyleSheet::getHash() const
         if ( _selectors[i] )
             hash = hash * 31 + _selectors[i]->getHash() + i*15324;
     }
+    // Only non-empty when this instance opted into tracking (see
+    // _trackFontFaceDecls): folds @font-face state (notably src: local()
+    // targets, which don't otherwise appear in any selector/declaration)
+    // into the hash.
+    for ( int i=0; i<_fontFaceDecls.length(); i++ ) {
+        const LVFontFaceDecl & d = _fontFaceDecls[i];
+        lUInt32 declHash = d.url.getHash();
+        declHash = declHash * 31 + d.face.getHash();
+        declHash = declHash * 31 + (lUInt32)d.weight;
+        declHash = declHash * 31 + (lUInt32)d.width;
+        declHash = declHash * 31 + (lUInt32)d.italic;
+        declHash = declHash * 31 + (lUInt32)d.isLocal;
+        hash = hash * 31 + declHash + i*7919;
+    }
     return hash;
 }
 
@@ -7322,8 +8240,6 @@ bool LVStyleSheet::parseAndAdvance( const char * &str, bool useragent_sheet, lSt
     }
     LVCssSelector * selector = NULL;
     LVCssSelector * prev_selector;
-    int err_count = 0;
-    int rule_count = 0;
     for (;*str;)
     {
         // new rule
@@ -7360,7 +8276,6 @@ bool LVStyleSheet::parseAndAdvance( const char * &str, bool useragent_sheet, lSt
             if ( !decl->parse( str, useragent_sheet, _doc, codeBase ) )
             {
                 err = true;
-                err_count++;
             }
             else
             {
@@ -7374,7 +8289,6 @@ bool LVStyleSheet::parseAndAdvance( const char * &str, bool useragent_sheet, lSt
                     if ( decl->isPresentationalHint() )
                         p->setIsPresentationalHint(true);
                 }
-                rule_count++;
             }
             break;
         }
@@ -7385,7 +8299,7 @@ bool LVStyleSheet::parseAndAdvance( const char * &str, bool useragent_sheet, lSt
             delete selector;
             // We may have stumbled on a @ rule (@namespace, @media...): parse or skip it properly
             if ( *str == '@' ) {
-                parse_or_skip_at_rule(str, _doc);
+                parse_or_skip_at_rule(str, _doc, codeBase, true, this);
             }
             else if ( *str == '}' && _nested ) {
                 // We're done parsing this nested CSS block
@@ -7465,9 +8379,11 @@ bool LVStyleSheet::gatherNodeMatchingRulesets(ldomNode * node, const char * str,
             break;
         }
         if (err) {
-            // We may have stumbled on a @ rule (@namespace, @media...): parse or skip it properly
+            // We may have stumbled on a @ rule (@namespace, @media...): parse or skip it properly.
+            // parseFontFace=false: this only gathers matching CSS text for display (e.g. a node
+            // style inspector) and must not register fonts as a side effect of that.
             if ( *str == '@' ) {
-                parse_or_skip_at_rule(str, _doc);
+                parse_or_skip_at_rule(str, _doc, lString32::empty_str, false);
             }
             else {
                 // ignore current rule: skip to block closing '}'
@@ -7510,6 +8426,15 @@ void LVStyleSheet::merge(const LVStyleSheet &other) {
         }
     }
     _selector_count += other._selector_count;
+    // Propagate @font-face declarations so they are preserved in cache entries
+    // up the @import chain and can be replayed for subsequent DocFragments --
+    // but only into a destination that actually tracks them (see
+    // _trackFontFaceDecls); merging into the live document stylesheet, which
+    // never gets cached, would just accumulate decls nothing ever reads.
+    if ( _trackFontFaceDecls ) {
+        for (int i = 0; i < other._fontFaceDecls.length(); i++)
+            _fontFaceDecls.add(other._fontFaceDecls[i]);
+    }
 }
 
 /// extract @import filename from beginning of CSS

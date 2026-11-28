@@ -11,12 +11,16 @@
 
 *******************************************************/
 
+#include "crsetup.h"
+
 #include <stdlib.h>
 #include <string.h>
 #include "../include/lvtextfm.h"
 #include "../include/lvtinydom.h"
 #include "../include/fb2def.h"
 #include "../include/lvrend.h"
+#include "../include/renderutil.h"
+#include "../include/drawutil.h"
 
 // Note about box model/sizing in crengine:
 // https://quirksmode.org/css/user-interface/boxsizing.html says:
@@ -52,6 +56,9 @@
 
 int gRenderDPI = DEF_RENDER_DPI; // if 0: old crengine behaviour: 1px/pt=1px, 1in/cm/pc...=0px
 bool gRenderScaleFontWithDPI = DEF_RENDER_SCALE_FONT_WITH_DPI;
+
+// opsz when gRenderDPI isn't a usable screen DPI: typical body text size
+#define OPSZ_FALLBACK_PT 12.0f
 
 int scaleForRenderDPI( int value ) {
     // if gRenderDPI == 0 or 96, use value as is (1px = 1px)
@@ -1327,7 +1334,7 @@ public:
                 table_paddings_width = 0;
                 if ( !border_collapse ) { // padding were not applied when border-collapse
                     table_paddings_width += lengthToPx(elem, table_style->padding[0], table_width);
-                    table_paddings_width += lengthToPx(elem, table_style->padding[0], table_width);
+                    table_paddings_width += lengthToPx(elem, table_style->padding[1], table_width);
                 }
                 assignable_width = table_width - table_outer_borders_width - table_paddings_width - table_borderspacings_width;
                 restw = assignable_width - min_needed_width;
@@ -2375,7 +2382,8 @@ bool isSameFontStyle( css_style_rec_t * style1, css_style_rec_t * style2 )
         && (style1->font_size == style2->font_size)
         && (style1->font_style == style2->font_style)
         && (style1->font_name == style2->font_name)
-        && (style1->font_weight == style2->font_weight);
+        && (style1->font_weight == style2->font_weight)
+        && (style1->font_width == style2->font_width);
 }
 
 static int rend_font_base_weight = 400;
@@ -2394,7 +2402,12 @@ int LVRendGetBaseFontWeight()
     return rend_font_base_weight;
 }
 
-LVFontRef getFont(ldomNode * node, css_style_rec_t * style, int documentId)
+/// docFragmentIdx: pass the node's DocFragment sibling index if the caller already
+/// knows it (eg. from a traversal that tracks it), or leave at the default to
+/// have it looked up by walking up from node (see ldomNode::getDocFragmentIdx()).
+/// This walk-up is meant as a fallback for callers that don't already know
+/// the DocFragment they're working in.
+LVFontRef getFont(ldomNode * node, css_style_rec_t * style, int documentId, int docFragmentIdx)
 {
     int sz;
     if ( style->font_size.type == css_val_em || style->font_size.type == css_val_ex ||
@@ -2414,8 +2427,8 @@ LVFontRef getFont(ldomNode * node, css_style_rec_t * style, int documentId)
     if ( sz > 340 )
         sz = 340;
     int fw;
-    if (style->font_weight>=css_fw_100 && style->font_weight<=css_fw_900)
-        fw = ((style->font_weight - css_fw_100)+1) * 100;
+    if (style->font_weight >= 1 && style->font_weight <= 1000)
+        fw = (int)style->font_weight;
     else
         fw = 400;
     fw += (rend_font_base_weight - 400);
@@ -2429,6 +2442,21 @@ LVFontRef getFont(ldomNode * node, css_style_rec_t * style, int documentId)
     else if ( fw>999 )
         fw = 999;
     // printf("cssd_font_family: %d %s", style->font_family, style->font_name.c_str());
+    // wght/ital are passed via the weight/italic params below, not here:
+    // GetFont's computeVariations() derives those from weight/italic and
+    // ignores requested.wght/requested.ital.
+    LVFontVariations variations;
+    // opsz in points. A user-set gRenderDPI approximates the screen DPI;
+    // the default (96) or "off" (0) doesn't, so use a fixed fallback.
+    if (style->font_optical_sizing != css_fos_none) {
+        float opsz = gRenderDPI >= 100 ? sz * 72.0f / (float)gRenderDPI : OPSZ_FALLBACK_PT;
+        variations.set(LVFONT_TAG_OPSZ, opsz);
+    }
+    // font-width: selects among static width faces, and sets the wdth axis of variable ones.
+    if (style->font_width != css_fwd_normal)
+        variations.set(LVFONT_TAG_WDTH, style->font_width / 10.0f);
+    if (docFragmentIdx == DOC_FRAGMENT_IDX_UNKNOWN)
+        docFragmentIdx = (documentId != -1) ? node->getDocFragmentIdx() : -1;
     LVFontRef fnt = fontMan->GetFont(
         sz,
         fw,
@@ -2436,7 +2464,9 @@ LVFontRef getFont(ldomNode * node, css_style_rec_t * style, int documentId)
         style->font_family,
         lString8(style->font_name.c_str()),
         style->font_features.value, // (.type is always css_val_unspecified after setNodeStyle())
-        documentId, true); // useBias=true, so that our preferred font gets used
+        documentId, true, // useBias=true, so that our preferred font gets used
+        variations.empty() ? NULL : &variations,
+        docFragmentIdx);
     //fnt = LVCreateFontTransform( fnt, LVFONT_TRANSFORM_EMBOLDEN );
     return fnt;
 }
@@ -2570,6 +2600,72 @@ lUInt32 styleToTextFmtFlags( bool is_block, const css_style_ref_t & style, lUInt
     return flg;
 }
 
+// Returns the used line-height in screen px for a node style.
+// All related values (%, em, ex, unitless) apply their factor to font->getSize().
+// Only "normal" uses font->getHeight(). Absolute units and rem-like units are
+// handled by lengthToPx().
+static int getLineHeightPx(ldomNode * node, css_style_rec_t * style, LVFontRef font)
+{
+    ldomDocument * doc = node->getDocument();
+    if ( style->line_height.type == css_val_screen_px ) {
+        // (If in screen_px, interline_scale_factor has already been
+        // applied in  setNodeStyle() when inherited.)
+        return style->line_height.value;
+    }
+    int line_h;
+    if ( style->line_height.type == css_val_unspecified && style->line_height.value == css_generic_normal ) {
+        line_h = font->getHeight();
+    }
+    else if ( style->line_height.type == css_val_lh || style->line_height.type == css_val_rlh
+            || style->line_height.type == css_val_urlh ) {
+        // setNodeStyle() resolves line-height: lh/rlh to screen_px, so seeing them
+        // here mostly means we are being asked too early: fall back to the font height.
+        line_h = font->getHeight();
+    }
+    else {
+        // In all other cases (%, em, unitless/unspecified), we can just
+        // scale 'em', and use the computed value for absolute sized
+        // values and 'rem' (related to root element font size).
+        int em = font->getSize();
+        line_h = lengthToPx(node, style->line_height, em, em, true);
+        if ( line_h < 0 )
+            line_h = font->getHeight();
+    }
+    // Scale line_h according to document's _interlineScaleFactor
+    int interline_scale_factor = doc->getInterlineScaleFactor();
+    if ( interline_scale_factor != INTERLINE_SCALE_FACTOR_NO_SCALE )
+        line_h = (line_h * interline_scale_factor) >> INTERLINE_SCALE_FACTOR_SHIFT;
+    return line_h;
+}
+
+static int getUserRootLineHeightPx(ldomDocument * doc)
+{
+    // Our private u* root units stay anchored to the document default font,
+    // ie. the user/UI root baseline rather than the publisher's <html> style.
+    int line_h = doc->getDefaultFont()->getHeight();
+    int interline_scale_factor = doc->getInterlineScaleFactor();
+    if ( interline_scale_factor != INTERLINE_SCALE_FACTOR_NO_SCALE )
+        line_h = (line_h * interline_scale_factor) >> INTERLINE_SCALE_FACTOR_SHIFT;
+    return line_h;
+}
+
+static ldomNode * getRootUnitNode(ldomNode * node)
+{
+    // The CSS root can be the real <html>/<FictionBook>, or a DocFragment in
+    // EPUB/CHM where <html> has been rewritten to that fragment wrapper. Walk up
+    // from the current node so rem/rlh stay local to the current fragment.
+    for ( ldomNode * n = node; n; n = n->getParentNode() ) {
+        lUInt16 node_id = n->getNodeId();
+        if ( node_id == el_DocFragment || node_id == el_html || node_id == el_FictionBook )
+            return n;
+    }
+    ldomDocument * doc = node->getDocument();
+    ldomNode * root = doc->getRootNode();
+    if ( root && root->getChildCount() > 0 )
+        root = root->getChildNode(0);
+    return root;
+}
+
 // Convert CSS value (type + number value) to screen px
 int lengthToPx( ldomNode * node, css_length_t val, int base_px, int base_em, bool unspecified_as_em )
 {
@@ -2625,8 +2721,45 @@ int lengthToPx( ldomNode * node, css_length_t val, int base_px, int base_em, boo
         break;
     }
 
-    case css_val_rem: // value = rem*256 (font size of the root element)
+    case css_val_urem: // value = urem*256 (engine/user root font size)
         px = (node->getDocument()->getDefaultFont()->getSize() * val.value) >> 8;
+        break;
+    case css_val_rem: // value = rem*256 (font size of the document root element)
+        {
+            ldomNode * root = getRootUnitNode(node);
+            // When the actual root element font is not available yet (typically
+            // while we are computing it), rem falls back to the initial document default.
+            int root_font_size = root && !root->getFont().isNull()
+                    ? root->getFont()->getSize()
+                    : node->getDocument()->getDefaultFont()->getSize();
+            px = (root_font_size * val.value) >> 8;
+        }
+        break;
+    case css_val_rex:
+    case css_val_rch: // Same approximation as ex/ch, but from the document root element font size.
+        {
+            ldomNode * root = getRootUnitNode(node);
+            int root_font_size = root && !root->getFont().isNull()
+                    ? root->getFont()->getSize()
+                    : node->getDocument()->getDefaultFont()->getSize();
+            px = (root_font_size * val.value) >> 9;
+        }
+        break;
+
+    case css_val_urlh: // engine/user root line height
+        px = (getUserRootLineHeightPx(node->getDocument()) * val.value) >> 8;
+        break;
+    case css_val_lh:
+        px = (getLineHeightPx(node, node->getStyle().get(), node->getFont()) * val.value) >> 8;
+        break;
+    case css_val_rlh:
+        {
+            ldomNode * root = getRootUnitNode(node);
+            int root_line_h = root && !root->getStyle().isNull() && !root->getFont().isNull()
+                    ? getLineHeightPx(root, root->getStyle().get(), root->getFont())
+                    : getUserRootLineHeightPx(node->getDocument());
+            px = (root_line_h * val.value) >> 8;
+        }
         break;
 
     /* absolute value, less often used - value = unit*256 */
@@ -2650,6 +2783,10 @@ int lengthToPx( ldomNode * node, css_length_t val, int base_px, int base_em, boo
     case css_val_pc: // 12 pt     6pc = 96px
         if (gRenderDPI)
             px = 96 * value / 6 >> 8;
+        break;
+    case css_val_q: // 40q = 1cm = 96/2.54px
+        if (gRenderDPI)
+            px = (int)(96 * value / 101.6) >> 8;
         break;
     case css_val_vw: {
         int page_width = node->getDocument()->getPageWidth();
@@ -2688,7 +2825,10 @@ int lengthToPx( ldomNode * node, css_length_t val, int base_px, int base_em, boo
 bool is_length_relative_unit(css_length_t val)
 {
     return (val.type == css_val_percent || val.type == css_val_em ||
-            val.type == css_val_ex || val.type == css_val_ch || val.type == css_val_rem ||
+            val.type == css_val_ex || val.type == css_val_ch ||
+            val.type == css_val_rem || val.type == css_val_urem ||
+            val.type == css_val_rex || val.type == css_val_rch ||
+            val.type == css_val_lh || val.type == css_val_rlh || val.type == css_val_urlh ||
             val.type == css_val_vw || val.type == css_val_vh ||
             val.type == css_val_vmin || val.type == css_val_vmax);
 }
@@ -2803,9 +2943,10 @@ bool getStyledImageSize( ldomNode * enode, int & img_width, int & img_height, in
         //     https://wiki.mozilla.org/SVG:Sizing
         //     https://docs.google.com/presentation/d/1POUiroOBbLmXYlQKf0pIR8zVkHWH9jRVN-w8A4aNsIk/
         //     https://oreillymedia.github.io/Using_SVG/guide/units.html
-        //   ie. <svg width="100%" height="100%" viewBox="0 0 509 800" preserveAspectRatio="xMidYMid meet">
-        //   SVG wrappers for cover images use width="100%" and height="100%"
-        //   So, assume the % to be relative to the container width and the page height
+        //   We still resolve a % width against the known container width, as that gives
+        //   sensible results for the common wrappers like:
+        //     <svg width="100%" height="100%" viewBox="0 0 509 800" ...>
+        //   But for height we only resolve % when we have a definite container height.
         lString32 at_width = enode->getAttributeValue(attr_width);
         if ( !at_width.empty() ) {
             lString8 s8 = UnicodeToUtf8(at_width);
@@ -2824,8 +2965,20 @@ bool getStyledImageSize( ldomNode * enode, int & img_width, int & img_height, in
             css_length_t svg_h;
             if ( parse_number_value(s, svg_h) ) {
                 if ( svg_h.type == css_val_percent ) {
-                    int ref_height = enode->getDocument()->getPageHeight() - enode->getSurroundingAddedHeight(true);
-                    height = lengthToPx(enode, svg_h, ref_height);
+                    if ( container_height >= 0 ) {
+                        height = lengthToPx(enode, svg_h, container_height);
+                    }
+                    // We used to have:
+                    //  int ref_height = enode->getDocument()->getPageHeight() - enode->getSurroundingAddedHeight(true);
+                    //  height = lengthToPx(enode, svg_h, ref_height);
+                    // to treat height="100%" as "page height", but this makes
+                    // inline or inline-block SVG wrappers spuriously page-tall.
+                    // But it seems we can just leave it unset: the generic used-value
+                    // sizing code below will derive the missing height from the
+                    // resolved width and the SVG intrinsic aspect ratio.
+                    // Then, when formatted by lvtextfm.cpp, it may be scaled down
+                    // further so the final rendered height, plus surrounding
+                    // margins/borders/padding, does not overflow the page height.
                 }
                 else if ( is_length_relative_unit(svg_h) ) {
                     height = lengthToPx(enode, svg_h, 0);
@@ -3147,17 +3300,7 @@ lString32 renderListItemMarker( ldomNode * enode, int & marker_width, int * fina
         // kind of background, if inside it has already been drawn)
         lUInt32 bgcl = LTEXT_COLOR_TRANSPARENT;
         if (line_h < 0) { // -1, not specified by caller: find it out from the node
-            if ( style->line_height.type == css_val_unspecified &&
-                        style->line_height.value == css_generic_normal ) {
-                line_h = font->getHeight(); // line-height: normal
-            }
-            else {
-                int em = font->getSize();
-                line_h = lengthToPx(enode, style->line_height, em, em, true);
-            }
-            // Scale line_h according to document's _interlineScaleFactor
-            if (style->line_height.type != css_val_screen_px && doc->getInterlineScaleFactor() != INTERLINE_SCALE_FACTOR_NO_SCALE)
-                line_h = (line_h * doc->getInterlineScaleFactor()) >> INTERLINE_SCALE_FACTOR_SHIFT;
+            line_h = getLineHeightPx(enode, style.get(), font);
             if ( STYLE_HAS_CR_HINT(style, STRUT_CONFINED) )
                 flags |= LTEXT_STRUT_CONFINED;
             if ( final_line_h ) {
@@ -3265,9 +3408,9 @@ bool renderAsListStylePositionInside( const css_style_ref_t style, bool is_rtl=f
 //   int h = LFormattedTextRef->Format((lUInt16)width, (lUInt16)page_h)
 // to do the actual width-constrained rendering of the AddSource*'ed objects.
 // Note: fmt is the RenderRectAccessor of the final block itself, and is passed
-// as is to the inline children elements: it is only used to get the width of
-// the container, which is only needed to compute indent (text-indent) values in %,
-// and to get paragraph direction (LTR/RTL/UNSET).
+// as is to the inline children elements: it is used to get the container width
+// for text-indent:NN%, paragraph direction (LTR/RTL/UNSET), and the height:NN%
+// base to keep in the formatter for measuring inline images.
 void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAccessor * fmt, lUInt32 & baseflags,
                        int indent, int line_h, TextLangCfg * lang_cfg, lUInt32 bgcolor, int valign_dy,
                        bool * is_link_start, lString32 running_bidi_ctrlchars )
@@ -3278,10 +3421,8 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
     // use them here, in a few other places dealing with erm_final block (ie. getRenderedWidths(),
     // getRect() and createXPointer(pt)), and for footnote links in renderBlockElement().
     // It's possible some other use of them elsewhere is needed, but has not yet been discovered.)
-    // Note that for objects (images, floats and inline-block boxes), we pass the effective/source
-    // node (which seems rather ok, web browsers don't ensure the ::first-ilne style on them) as
-    // it would otherwise get quite complicated (and need to infect renderBlockElement(), which
-    // render these, with the node->*Effective* variants).
+    // Note: we now also pass cloneNodes for objects (floats and inline-block boxes, but not images),
+    // which needs renderBlockElementEnhanced() to also use a few *Effective* variants.
 
     if ( baseflags & LTEXT_IS_FIRST_LINE_ENOUGH ) {
         // Still a children of pseudoElem[FirstLine], but we have met a <br/> and
@@ -3294,6 +3435,11 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
         lvdom_element_render_method rm = enode->getRendMethod();
         if ( rm == erm_invisible )
             return; // don't draw invisible
+
+        if ( rm == erm_final ) {
+            // txform may need it for inline images sizing
+            txform->setPercentHeightBase(fmt->getPercentHeightBase());
+        }
 
         if ( enode->hasEffectiveAttribute( attr_lang ) ) {
             lString32 lang_tag = enode->getEffectiveAttributeValue( attr_lang );
@@ -3311,7 +3457,7 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
             // be guessed and renderBlockElement() called to render it
             // and get is height, so LFormattedText knows how to render
             // this erm_final text around it.
-            txform->AddSourceObject(baseflags, LTEXT_OBJECT_IS_FLOAT, line_h, valign_dy, indent, enode->getEffectiveNode(), lang_cfg );
+            txform->AddSourceObject(baseflags, LTEXT_OBJECT_IS_FLOAT, line_h, valign_dy, indent, enode, lang_cfg );
             baseflags &= ~LTEXT_FLAG_NEWLINE & ~LTEXT_SRC_IS_CLEAR_BOTH; // clear newline flag
             return;
         }
@@ -3388,7 +3534,6 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
         if ( is_pseudoElem_FirstLine ) {
             flags |= LTEXT_IS_FIRST_LINE_CLONE;
         }
-
         // About background-color:
         // If erm_final, the background will be drawn by DrawDocument, and should not
         // be drawn by the LFormattedText txform.
@@ -3509,6 +3654,15 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
             }
         }
 
+        // Applied initial-letter uses a dedicated rendering layout bundle containing:
+        // the enlarged font, the line-height for the drawn run, and, when possible,
+        // a tighter ink-based inner band for the pseudo final block itself.
+        InitialLetterTextLayout initial_letter_layout;
+        bool has_initial_letter_layout = getInitialLetterTextLayout(enode, line_h, initial_letter_layout);
+        if ( has_initial_letter_layout && initial_letter_layout.tightened ) {
+            line_h = initial_letter_layout.line_height;
+        }
+
         if ( (flags & LTEXT_FLAG_NEWLINE) && ( rm == erm_final || ( legacy_rendering && is_block ) ) ) {
             // Top and single 'final' node (unless in the degenerate case
             // of obsolete css_d_list_item_legacy):
@@ -3605,7 +3759,11 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
                 int fh = enode->getFont()->getHeight();
                 int fb = enode->getFont()->getBaseline();
                 int f_half_leading = (line_h - fh) / 2;
-                txform->setStrut(line_h, fb + f_half_leading);
+                int strut_baseline = fb + f_half_leading;
+                if ( has_initial_letter_layout ) {
+                    strut_baseline = initial_letter_layout.strut_baseline;
+                }
+                txform->setStrut(line_h, strut_baseline);
             }
         }
         else if ( STYLE_HAS_CR_HINT(style, STRUT_CONFINED) ) {
@@ -3792,19 +3950,14 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
                 valign_dy -= lengthToPx(enode, vertical_align, base_pct, base_em);
             }
         }
-        switch ( style->text_decoration ) {
-            case css_td_underline:
-            case css_td_blink: // (render it underlined)
-                flags |= LTEXT_TD_UNDERLINE;
-                break;
-            case css_td_overline:
-                flags |= LTEXT_TD_OVERLINE;
-                break;
-            case css_td_line_through:
-                flags |= LTEXT_TD_LINE_THROUGH;
-                break;
-            default:
-                break;
+        if ( (style->text_decoration & css_td_underline) || (style->text_decoration & css_td_blink) ) {
+            flags |= LTEXT_TD_UNDERLINE; // (render blink as underline)
+        }
+        if ( style->text_decoration & css_td_overline ) {
+            flags |= LTEXT_TD_OVERLINE;
+        }
+        if ( style->text_decoration & css_td_line_through ) {
+            flags |= LTEXT_TD_LINE_THROUGH;
         }
         switch ( style->hyphenate ) {
             case css_hyph_auto:
@@ -3821,7 +3974,7 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
         // is not obvious from the specs. Let's do as it does.
         // It looks like we should do the same for inline-block boxes
         // (Not modified and not tested with ::first-line, if this can ever happen.)
-        if ( parent && (parent->isFloatingBox() || parent->isBoxingInlineBox()) ) {
+        if ( parent && (parent->isEffectiveFloatingBox() || parent->isEffectiveBoxingInlineBox()) ) {
             if ( rm == erm_final && is_object ) {
                 // When an image is the single top final node in a float (which is
                 // the case for individual floating images (<IMG style="float: left">),
@@ -4099,7 +4252,7 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
                 // These might have no effect, but let's explicitely drop them.
                 valign_dy = 0;
                 indent = 0;
-                txform->AddSourceObject(flags, LTEXT_OBJECT_IS_INLINE_BOX|LTEXT_OBJECT_IS_EMBEDDED_BLOCK, line_h, valign_dy, indent, enode->getEffectiveNode(), lang_cfg );
+                txform->AddSourceObject(flags, LTEXT_OBJECT_IS_INLINE_BOX|LTEXT_OBJECT_IS_EMBEDDED_BLOCK, line_h, valign_dy, indent, enode, lang_cfg );
                 // Let flags unchanged, with their newline/alignment flag as if it
                 // hadn't been consumed, so it is reported back into baseflags below
                 // so that the next sibling (or upper followup inline node) starts
@@ -4114,7 +4267,7 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
             else {
                 // We use the flags computed previously (and not baseflags) as they
                 // carry vertical alignment
-                txform->AddSourceObject(flags, LTEXT_OBJECT_IS_INLINE_BOX, line_h, valign_dy, indent, enode->getEffectiveNode(), lang_cfg );
+                txform->AddSourceObject(flags, LTEXT_OBJECT_IS_INLINE_BOX, line_h, valign_dy, indent, enode, lang_cfg );
                 flags &= ~LTEXT_FLAG_NEWLINE & ~LTEXT_SRC_IS_CLEAR_BOTH; // clear newline flag
             }
         }
@@ -4280,9 +4433,23 @@ void renderFinalBlock( ldomNode * enode, LFormattedText * txform, RenderRectAcce
                                     case css_tt_none: break;
                                     case css_tt_inherit: break;
                                 }
-                                int em = font->getSize();
+                                int first_letter_line_h = line_h;
+                                LVFontRef initial_letter_font;
+                                if ( has_initial_letter_layout ) {
+                                    first_letter_line_h = initial_letter_layout.first_letter_line_height;
+                                    initial_letter_font = initial_letter_layout.font;
+                                    if ( !initial_letter_font.isNull() ) {
+                                        font = initial_letter_font;
+                                    }
+                                }
+                                int em = enode->getFont()->getSize();
                                 int letter_spacing = lengthToPx(enode, style->letter_spacing, em);
-                                txform->AddSourceLine( firstLetterTxt.c_str(), firstLetterTxt.length(), cl, bgcl, font.get(), lang_cfg, flags|LTEXT_FLAG_OWNTEXT, line_h, valign_dy, indent, enode, 0, letter_spacing);
+                                // This is currently the only case where we pass to AddSourceLine()
+                                // a 'LVFontRef retained_font' with our initial_letter_font. It is actually
+                                // the same font as passed as 'font', but its LVFontRef must additionally
+                                // be passed for our here-local initial_letter_font to be kept alive for
+                                // later drawing after we have left this scope.
+                                txform->AddSourceLine( firstLetterTxt.c_str(), firstLetterTxt.length(), cl, bgcl, font.get(), lang_cfg, flags|LTEXT_FLAG_OWNTEXT, first_letter_line_h, valign_dy, indent, enode, 0, letter_spacing, initial_letter_font );
                                 flags &= ~LTEXT_FLAG_NEWLINE & ~LTEXT_SRC_IS_CLEAR_BOTH; // clear newline flag
                             }
                         }
@@ -4653,6 +4820,7 @@ void copystyle( css_style_ref_t source, css_style_ref_t dest )
     dest->font_size.value = source->font_size.value ;
     dest->font_style = source->font_style ;
     dest->font_weight = source->font_weight ;
+    dest->font_width = source->font_width ;
     dest->font_features.type = source->font_features.type ;
     dest->font_features.value = source->font_features.value ;
     dest->text_indent = source->text_indent ;
@@ -4692,9 +4860,18 @@ void copystyle( css_style_ref_t source, css_style_ref_t dest )
     dest->border_color[1]=source->border_color[1];
     dest->border_color[2]=source->border_color[2];
     dest->border_color[3]=source->border_color[3];
+    dest->border_radius_h[0]=source->border_radius_h[0];
+    dest->border_radius_h[1]=source->border_radius_h[1];
+    dest->border_radius_h[2]=source->border_radius_h[2];
+    dest->border_radius_h[3]=source->border_radius_h[3];
+    dest->border_radius_v[0]=source->border_radius_v[0];
+    dest->border_radius_v[1]=source->border_radius_v[1];
+    dest->border_radius_v[2]=source->border_radius_v[2];
+    dest->border_radius_v[3]=source->border_radius_v[3];
     dest->background_image=source->background_image;
     dest->background_repeat=source->background_repeat;
-    dest->background_position=source->background_position;
+    dest->background_position[0]=source->background_position[0];
+    dest->background_position[1]=source->background_position[1];
     dest->background_size[0]=source->background_size[0];
     dest->background_size[1]=source->background_size[1];
     dest->border_collapse=source->border_collapse;
@@ -4826,16 +5003,7 @@ void getPageBreakStyle( ldomNode * el, css_page_break_t &before, css_page_break_
     }
 }
 
-// Default border width in screen px when border requested but no width specified
-// #define DEFAULT_BORDER_WIDTH 2
-// Note: the default style for border_width used to be (css_val_unspecified, 0),
-// and this was used when this value was met.
-// We since updated that default style to (css_val_px, 3) (3px, "medium), so this
-// would now only be used if lengthToPx() would round to 0 a non-zero value (which
-// it currently ensures to not have this happen...).
-// Let's keep the logic below, and set this to 1 as an added security, so we get
-// non-zero border always shown with a width of at least 1 screen px.
-#define DEFAULT_BORDER_WIDTH 1
+// DEFAULT_BORDER_WIDTH is declared in drawutil.h (shared with DrawBorder()).
 
 //measure border width, 0 for top,1 for right,2 for bottom,3 for left
 int measureBorder(ldomNode *enode,int border) {
@@ -5292,8 +5460,7 @@ int renderBlockElementLegacy( LVRendPageContext & context, ldomNode * enode, int
                         if ( child->isText() ) {
                             // We may occasionally let empty text nodes among block elements,
                             // just skip them
-                            lString32 s = child->getText();
-                            if ( IsEmptySpace(s.c_str(), s.length() ) )
+                            if ( child->isWhitespaceText() )
                                 continue;
                             crFatalError(144, "Attempting to render non-empty Text node");
                         }
@@ -5606,7 +5773,8 @@ private:
         int in_y_min;
         int in_y_max;
         bool avoid_pb_inside;
-        void reset(int dir, lInt32 langNodeIdx, int xmin, int xmax, int overxmin, int overxmax, int ly, int iymin, int iymax, bool avoidpbinside) {
+        int percent_height_base; // content-box height of the parent level (used by children for height:NN%)
+        void reset(int dir, lInt32 langNodeIdx, int xmin, int xmax, int overxmin, int overxmax, int ly, int iymin, int iymax, bool avoidpbinside, int percentHeightBase) {
             direction = dir;
             lang_node_idx = langNodeIdx;
             x_min = xmin;
@@ -5617,8 +5785,9 @@ private:
             in_y_min = iymin;
             in_y_max = iymax;
             avoid_pb_inside = avoidpbinside;
+            percent_height_base = percentHeightBase;
         }
-        BlockShift(int dir, lInt32 langNodeIdx, int xmin, int xmax, int overxmin, int overxmax, int ly, int iymin, int iymax, bool avoidpbinside) :
+        BlockShift(int dir, lInt32 langNodeIdx, int xmin, int xmax, int overxmin, int overxmax, int ly, int iymin, int iymax, bool avoidpbinside, int percentHeightBase) :
                 direction(dir),
                 lang_node_idx(langNodeIdx),
                 x_min(xmin),
@@ -5628,7 +5797,8 @@ private:
                 l_y(ly),
                 in_y_min(iymin),
                 in_y_max(iymax),
-                avoid_pb_inside(avoidpbinside)
+                avoid_pb_inside(avoidpbinside),
+                percent_height_base(percentHeightBase)
                 { }
     };
     class BlockFloat : public lvRect {
@@ -5691,6 +5861,7 @@ private:
     int  l_y;         // absolute y at which current level started
     int  in_y_min;    // min/max children content abs y (for floats in current or inner levels
     int  in_y_max;    //   that overflow this level height)
+    int  percent_height_base; // content-box height for children to resolve height:NN% (-1 if no height to resolve %)
     int  x_min;       // current left min x
     int  x_max;       // current right max x
     int  usable_overflow_x_min;  // current left and right x usable for glyph overflows and hanging punctuation,
@@ -5707,6 +5878,9 @@ private:
     int  last_split_after_flag; // in case we need to adjust upcoming line's flag vs previous line's
     bool in_non_linear_sequence;
     bool in_combining_non_linear_sequence;
+    bool initial_letter_active;
+    lUInt32 initial_letter_id; // inlineBox id (x/width/side are rebuilt from it when needed)
+    int  initial_letter_end_y; // flow-relative end y, kept only for quick "already past current y?" checks
 
     // vm_* : state of our handling of collapsable vertical margins
     bool vm_has_some;              // true when some vertical margin added, reset to false when pushed
@@ -5732,6 +5906,7 @@ public:
         l_y(0),
         in_y_min(0),
         in_y_max(0),
+        percent_height_base(-1),
         x_min(0),
         x_max(width),
         baseline_req(REQ_BASELINE_NOT_NEEDED),
@@ -5744,6 +5919,9 @@ public:
         last_split_after_flag(RN_SPLIT_AUTO),
         in_non_linear_sequence(false),
         in_combining_non_linear_sequence(false),
+        initial_letter_active(false),
+        initial_letter_id(0),
+        initial_letter_end_y(0),
         vm_has_some(false),
         vm_disabled(false),
         vm_target_avoid_pb_inside(false),
@@ -5809,6 +5987,9 @@ public:
     }
     int getCurrentLevelAbsoluteY() {
         return l_y;
+    }
+    int getPercentHeightBase() {
+        return percent_height_base;
     }
     int getPageHeight() {
         return page_height;
@@ -5929,6 +6110,44 @@ public:
         return baseline_y;
     }
 
+    bool hasCarriedInitialLetter() {
+        return initial_letter_active;
+    }
+    bool hasCarriedInitialLetterAtY(int y) {
+        return initial_letter_active && initial_letter_end_y > y;
+    }
+    void resetCarriedInitialLetterExclusion() {
+        initial_letter_active = false;
+        initial_letter_id = 0;
+        initial_letter_end_y = 0;
+    }
+    void setCarriedInitialLetterExclusion( lUInt32 node_id, int end_y ) {
+        if ( node_id == 0 || end_y <= c_y ) {
+            resetCarriedInitialLetterExclusion();
+            return;
+        }
+        initial_letter_active = true;
+        initial_letter_id = node_id;
+        initial_letter_end_y = end_y;
+    }
+    bool advancePastCarriedInitialLetter() {
+        if ( !initial_letter_active ) {
+            return false;
+        }
+        int cleared_y = initial_letter_end_y;
+        int dy = cleared_y - c_y;
+        if ( dy > 0 ) {
+            addSpaceToContext(c_y, cleared_y, 1, false, false, false);
+            moveDown( dy );
+            seen_content_since_page_split = true;
+        }
+        resetCarriedInitialLetterExclusion();
+        return dy > 0;
+    }
+
+    bool hasActiveFloatFootprint() {
+        return _floats.length() > 0 || initial_letter_active;
+    }
     bool hasActiveFloats() {
         return _floats.length() > 0;
     }
@@ -5971,7 +6190,7 @@ public:
         // Ensure avoid_pb_inside
         if ( avoid_pb_inside_just_toggled_off ) {
             avoid_pb_inside_just_toggled_off = false;
-            if ( !split_avoid_before && !hasFloatRunningAtY(starty) ) {
+            if ( !split_avoid_before && !hasFloatRunningAtY(starty) && !hasCarriedInitialLetterAtY(starty) ) {
                 // Previous added line may have RN_SPLIT_AFTER_AVOID, but
                 // we want to allow a split between it and this new line:
                 // just add an empty line to cancel the split avoid
@@ -6012,7 +6231,7 @@ public:
                 flags |= RN_SPLIT_AFTER_AVOID;
             if ( split_avoid_inside && !is_first & !is_last )
                 flags |= RN_SPLIT_BEFORE_AVOID | RN_SPLIT_AFTER_AVOID;
-            if ( hasFloatRunningAtY(y0) )
+            if ( hasFloatRunningAtY(y0) || hasCarriedInitialLetterAtY(y0) )
                 flags |= RN_SPLIT_BEFORE_AVOID;
             flags |= line_dir_flag;
             context.AddLine(y0, y1, flags);
@@ -6031,7 +6250,7 @@ public:
             // but we want to allow a split between it and this new
             // line or the coming pushed vertical margin:
             // just add an empty line to cancel the split avoid
-            if ( !(flags & RN_SPLIT_BEFORE_AVOID) && !hasFloatRunningAtY(c_y) ) {
+            if ( !(flags & RN_SPLIT_BEFORE_AVOID) && !hasFloatRunningAtY(c_y) && !hasCarriedInitialLetterAtY(c_y) ) {
                 context.AddLine( c_y, c_y, RN_SPLIT_BOTH_AUTO|line_dir_flag );
                 last_split_after_flag = RN_SPLIT_AUTO;
             }
@@ -6057,7 +6276,7 @@ public:
         // Most often for content lines, lvtextfm.cpp's LVFormatter will
         // have already checked for float (via BlockFloatFootprint), so
         // avoid calling hasFloatRunningAtY() when not needed
-        if ( !(flags & RN_SPLIT_BEFORE_AVOID) && hasFloatRunningAtY(c_y) )
+        if ( !(flags & RN_SPLIT_BEFORE_AVOID) && (hasFloatRunningAtY(c_y) || hasCarriedInitialLetterAtY(c_y)) )
             flags |= RN_SPLIT_BEFORE_AVOID;
         flags |= line_dir_flag;
         context.AddLine( c_y, c_y + height, flags );
@@ -6207,6 +6426,12 @@ public:
             // Avoid consecutive page split when no real content in between
             if ( BLOCK_RENDERING(rend_flags, ALLOW_PAGE_BREAK_WHEN_NO_CONTENT) || seen_content_since_page_split ) {
                 if ( vm_active_pb_flag != RN_SPLIT_ALWAYS ) {
+                    if ( hasCarriedInitialLetter() ) {
+                        // Don't break through a carried initial letter.
+                        // (For floats, break-before is handled earlier when preparing the child
+                        // in renderBlockElementEnhanced() where we also handle clear:)
+                        advancePastCarriedInitialLetter();
+                    }
                     // First break-before or break-after:always seen.
                     // Forget any previously seen margin, as it would
                     // collapse at end of previous page, but we won't
@@ -6320,6 +6545,12 @@ public:
         int margin = getCurrentVerticalMargin();
         vm_back_usable_as_margin = 0;
         // printf("pushing vertical margin %d (%x %d)\n", margin, vm_target_node, vm_target_level);
+
+        // A nested child may have produced a carried initial after an outer
+        // break-*:always was queued. Clear it at the last possible point.
+        if ( vm_active_pb_flag == RN_SPLIT_ALWAYS && hasCarriedInitialLetter() ) {
+            advancePastCarriedInitialLetter();
+        }
 
         // Note: below, we allow some margin (previous page margin) to be discarded
         // if it can not fit on the previous page and is pushed on next page. This is
@@ -6442,11 +6673,11 @@ public:
                     flags &= ~RN_SPLIT_AFTER_ALWAYS;
                     flags |= RN_SPLIT_AFTER_AVOID;
                 }
-                if ( hasFloatRunningAtY(c_y, margin) ) {
+                if ( hasFloatRunningAtY(c_y, margin) || hasCarriedInitialLetterAtY(c_y) ) {
                     // Don't discard margin, or we would discard some part of a float
                     flags &= ~RN_SPLIT_DISCARD_AT_START;
                 }
-                if ( hasFloatRunningAtY(c_y) ) {
+                if ( hasFloatRunningAtY(c_y) || hasCarriedInitialLetterAtY(c_y) ) {
                     // Avoid a split
                     flags &= ~RN_SPLIT_BEFORE_ALWAYS;
                     flags |= RN_SPLIT_BEFORE_AVOID;
@@ -6592,18 +6823,18 @@ public:
     // Enter/leave a block level: backup/restore some of this FlowState
     // fields, and do some housekeeping.
     void newBlockLevel( int width, int d_left, int usable_overflow_reset_left, int usable_overflow_reset_right,
-                                bool avoid_pb, int dir, lInt32 langNodeIdx ) {
+                                bool avoid_pb, int dir, lInt32 langNodeIdx, int child_percent_height_base ) {
         // Don't new/delete to avoid too many malloc/free, keep and re-use/reset
         // the ones already created
         if ( _shifts.length() <= level ) {
             _shifts.push( new BlockShift( direction, lang_node_idx,
                                     x_min, x_max, usable_overflow_x_min, usable_overflow_x_max,
-                                    l_y, in_y_min, in_y_max, avoid_pb_inside ) );
+                                    l_y, in_y_min, in_y_max, avoid_pb_inside, percent_height_base ) );
         }
         else {
             _shifts[level]->reset( direction, lang_node_idx,
                                     x_min, x_max, usable_overflow_x_min, usable_overflow_x_max,
-                                    l_y, in_y_min, in_y_max, avoid_pb_inside );
+                                    l_y, in_y_min, in_y_max, avoid_pb_inside, percent_height_base );
         }
         direction = dir;
         if (langNodeIdx != -1)
@@ -6617,6 +6848,7 @@ public:
         l_y = c_y;
         in_y_min = c_y;
         in_y_max = c_y;
+        percent_height_base = child_percent_height_base;
         level++;
         // Don't disable any upper avoid_pb_inside
         if ( avoid_pb ) {
@@ -6640,6 +6872,7 @@ public:
         l_y = prev->l_y;
         in_y_min = in_y_min < prev->in_y_min ? in_y_min : prev->in_y_min; // keep sublevel's one if smaller
         in_y_max = in_y_max > prev->in_y_max ? in_y_max : prev->in_y_max; // keep sublevel's one if larger
+        percent_height_base = prev->percent_height_base;
         if ( prev->avoid_pb_inside != avoid_pb_inside )
             avoid_pb_inside_just_toggled_off = true;
         avoid_pb_inside = prev->avoid_pb_inside;
@@ -6665,6 +6898,11 @@ public:
                     // to be here for addSpaceToContext() to ensure
                     // no page split over them
                 }
+            }
+            if ( initial_letter_active && initial_letter_end_y > new_c_y ) {
+                // A carried initial-letter tail cannot escape the block
+                // formatting context either.
+                new_c_y = initial_letter_end_y;
             }
             // addSpaceToContext() will take care of avoiding page split
             // where some (non-cleared) floats are still running.
@@ -6738,6 +6976,9 @@ public:
                 _floats.remove(i);
                 delete flt;
             }
+        }
+        if ( initial_letter_active && initial_letter_end_y <= c_y ) {
+            resetCarriedInitialLetterExclusion();
         }
         return had_floats_running;
     }
@@ -6971,10 +7212,11 @@ public:
     BlockFloatFootprint getFloatFootprint(ldomNode * node, int d_left, int d_right, int d_top ) {
         // Returns the footprint of current floats over a final block
         // to be laid out at current c_y (+d_top).
-        // This footprint will be a set of floats to represent outer
-        // floats possibly having some impact over the final block
-        // about to be formatted.
-        // These floats can be either:
+        // This footprint is mainly a set of floats that represents outer
+        // floats possibly having some impact over the final block about to be
+        // formatted. It may also carry one active initial-letter exclusion.
+        //
+        // The float part can be either:
         // - real floats rectangles, when they are no more than 5
         //   and ALLOW_EXACT_FLOATS_FOOTPRINTS is enabled
         // - or "fake" floats ("footprints") embodying all floats
@@ -6983,7 +7225,15 @@ public:
         //   intersecting with this final block, but whose y sets
         //   the minimal y for the possible upcoming embedded floats.
         //
-        // Why at most "5" real floats?
+        // When a carried initial-letter is present, we keep it separate from
+        // these fake float footprints when we can spare an exact saved id slot:
+        // a later formatting can then rebuild its own dedicated exclusion
+        // geometry from that initial-letter inlineBox rect. It must stay a
+        // distinct obstacle, not a normal float rect: ordinary float clear
+        // semantics should not apply to it, and later real floats should not
+        // stack against a previous initial-letter as if it were an actual float.
+        //
+        // Why at most "5" exact saved ids?
         // Because I initially went with the "fake" floats solution,
         // because otherwise, storing references (per final block) to
         // a variable number of other floatBox nodes would need another
@@ -6997,16 +7247,23 @@ public:
         // the real floatBoxes node (which I can if they are no more
         // than 5), so we can fetch their real positions and dimensions
         // each time a final block is to be (re-)formatted, to allow
-        // for a nicer layout of text around these (at most 5) floats.
+        // for a nicer layout of text around these floats. One of these
+        // slots may also be used by a carried initial-letter inlineBox.
 
         // We need erm_final at level 1 (body, floatBox or inlineBox child)
         // to clear their own floats, to get them accounted in the document,
         // float, or inlineBox height, so they are fully contained in it and
         // don't overflow. (Level 0 can't be erm_final).
         bool no_clear_own_floats = (level > 1) && BLOCK_RENDERING(rend_flags, DO_NOT_CLEAR_OWN_FLOATS);
-        BlockFloatFootprint footprint = BlockFloatFootprint( this, d_left, d_top, no_clear_own_floats);
-        if (_floats.length() == 0) // zero footprint if no float
+        // We will handle cross-block initial-letter carry, the formatter
+        // will give us back the exclusion and doesn't need to grow its
+        // height to its ink bottom
+        bool no_clear_own_initial_letter = true;
+        BlockFloatFootprint footprint = BlockFloatFootprint( this, d_left, d_top,
+                                            no_clear_own_floats, no_clear_own_initial_letter );
+        if ( !hasActiveFloatFootprint() ) // no float, no initial letter
             return footprint;
+        bool allow_exact = BLOCK_RENDERING(rend_flags, ALLOW_EXACT_FLOATS_FOOTPRINTS);
         int top_y = c_y + d_top;
         int left_x = x_min + d_left;
         int right_x = x_max - d_right;
@@ -7028,7 +7285,7 @@ public:
         // printf("left_x = x_min %d + d_left %d = %d  top_y=%d\n", x_min, d_left, left_x, top_y);
         for (int i=0; i<_floats.length(); i++) {
             BlockFloat * flt = _floats[i];
-            if ( BLOCK_RENDERING(rend_flags, ALLOW_EXACT_FLOATS_FOOTPRINTS) ) {
+            if ( allow_exact ) {
                 // Ignore floats already passed by and possibly not yet removed
                 if (flt->bottom > top_y) {
                     if (floats_involved < 5) { // at most 5 slots
@@ -7090,12 +7347,54 @@ public:
                 }
             }
         }
-        if ( floats_involved > 0 && floats_involved <= 5) {
+        if ( initial_letter_active && initial_letter_end_y > top_y ) {
+            // FlowState keeps only the inlineBox id: we must rebuild
+            // the formatter obstacle x/width/side from the current
+            // cached inlineBox geometry.
+            int abs_x;
+            int width;
+            int abs_end_y;
+            bool is_right;
+            if ( getInitialLetterInlineBoxExclusionById( node->getDocument(),
+                            initial_letter_id, abs_x, width, abs_end_y, is_right ) ) {
+                int exclusion_x = abs_x - left_x;
+                int exclusion_right = exclusion_x + width;
+                if ( exclusion_x < 0 )
+                    exclusion_x = 0;
+                if ( exclusion_right > final_width )
+                    exclusion_right = final_width;
+                if ( exclusion_right > exclusion_x ) {
+                    footprint.initial_letter_active = true;
+                    footprint.initial_letter_id = initial_letter_id;
+                    footprint.initial_letter_x = exclusion_x;
+                    footprint.initial_letter_width = exclusion_right - exclusion_x;
+                    footprint.initial_letter_is_right = is_right;
+                    // The carried exclusion end_y is already stored in the same
+                    // y-space as c_y, so just rebase it to this final block text top.
+                    footprint.initial_letter_end_y = initial_letter_end_y - top_y;
+                }
+            }
+        }
+        bool save_initial_letter_as_exact_id = footprint.initial_letter_active;
+        int exact_ids_involved = floats_involved + (save_initial_letter_as_exact_id ? 1 : 0);
+        bool use_exact_ids = allow_exact && exact_ids_involved > 0 && exact_ids_involved <= 5;
+        if ( !use_exact_ids && save_initial_letter_as_exact_id && _floats.length() == 0 ) {
+            // Even when exact float footprints are disabled, we can still use one
+            // saved id to preserve a carried initial-letter if no real floats are
+            // currently active: there is then no float footprint information to lose.
+            use_exact_ids = true;
+        }
+        if ( use_exact_ids ) {
             // We can use floatIds
             footprint.use_floatIds = true;
             footprint.nb_floatIds = floats_involved;
-            // No need to call generateEmbeddedFloatsFromFloatIds() as we
-            // already computed them above.
+            if ( save_initial_letter_as_exact_id ) {
+                footprint.floatIds[footprint.nb_floatIds] = footprint.initial_letter_id;
+                footprint.nb_floatIds++;
+            }
+            // No need to call generateEmbeddedFloatsFromFloatIds() as we already
+            // computed the float rectangles above. If an initial-letter inlineBox id
+            // is present, restore() will rebuild its carried exclusion from it.
             /* Uncomment for checking reproducible results (here and below)
                footprint.generateEmbeddedFloatsFromFloatIds( node, final_width );
             */
@@ -7125,13 +7424,41 @@ public:
                 footprint.left_min_y = 0;
             if (footprint.right_min_y < 0 )
                 footprint.right_min_y = 0;
-            // Generate the float to transfer
+            if ( footprint.initial_letter_active ) {
+                // Rare fallback when we cannot spare one saved exact-id slot for
+                // the initial-letter inlineBox: clear below it by turning the
+                // top footprint into a full-width exclusion.
+                int clear_y = footprint.initial_letter_end_y;
+                if ( footprint.left_h < clear_y )
+                    footprint.left_h = clear_y;
+                if ( footprint.right_h > footprint.left_h )
+                    footprint.left_h = footprint.right_h;
+                footprint.left_w = final_width;
+                footprint.right_w = final_width;
+                footprint.right_h = footprint.left_h;
+                if ( footprint.left_min_y < clear_y )
+                    footprint.left_min_y = clear_y;
+                if ( footprint.right_min_y < clear_y )
+                    footprint.right_min_y = clear_y;
+                footprint.initial_letter_active = false;
+                footprint.initial_letter_id = 0;
+            }
+            // Generate the floats to transfer
             footprint.generateEmbeddedFloatsFromFootprints( final_width );
         }
         return footprint;
     }
 
 }; // Done with FlowState
+
+void BlockFloatFootprint::forwardFoundInitialLetter(lUInt32 node_id, bool carry_on, int end_y)
+{
+    formatted_initial_letter_id = node_id;
+    if ( carry_on && node_id != 0 && end_y > 0 ) {
+        formatted_initial_letter_carry_on = true;
+        formatted_initial_letter_carry_end_y = end_y;
+    }
+}
 
 // Register overflowing embedded floats into the main flow
 void BlockFloatFootprint::forwardOverflowingFloat( int x, int y, int w, int h, bool r, ldomNode * node )
@@ -7155,13 +7482,66 @@ void BlockFloatFootprint::generateEmbeddedFloatsFromFloatIds( ldomNode * node,  
     // RenderRectAccessor of the current node, and all the floats
     // that were associated to the node because of their involvement
     // in text layout.
+    // Most saved ids are floatBox nodes; one slot may also contain
+    // a carried initial-letter inlineBox so we can rebuild its
+    // dedicated exclusion geometry.
     lvRect rc;
     node->getAbsRect( rc, true ); // get formatted text abs coordinates
     int node_x = rc.left;
     int node_y = rc.top;
+    initial_letter_active = false;
+    initial_letter_id = 0;
+    initial_letter_end_y = 0;
+    initial_letter_x = 0;
+    initial_letter_width = 0;
+    initial_letter_is_right = false;
     floats_cnt = 0;
     for (int i=0; i<nb_floatIds; i++) {
         ldomNode * fbox = node->getDocument()->getTinyNode(floatIds[i]); // get node from its dataIndex
+        if ( !fbox ) {
+            crFatalError(145, "Missing saved float footprint node");
+        }
+        if ( fbox->getEffectiveNodeId() == el_inlineBox ) {
+            int abs_x;
+            int width;
+            int abs_end_y;
+            bool is_right;
+            if ( !getInitialLetterInlineBoxPseudoElem(fbox) ) {
+                crFatalError(146, "Saved float footprint inlineBox is not an initial-letter");
+            }
+            if ( !getInitialLetterInlineBoxExclusion(fbox, abs_x, width, abs_end_y, is_right) ) {
+                crFatalError(147, "Failed to rebuild saved initial-letter exclusion");
+            }
+            int x0 = abs_x - node_x;
+            int x1 = x0 + width;
+            if ( x0 < 0 )
+                x0 = 0;
+            else if ( x0 > final_width )
+                x0 = final_width;
+            if ( x1 < 0 )
+                x1 = 0;
+            else if ( x1 > final_width )
+                x1 = final_width;
+            int end_y = abs_end_y - node_y;
+            if ( end_y <= 0 ) {
+                crFatalError(148, "Saved initial-letter exclusion has invalid end_y");
+            }
+            if ( x1 <= x0 ) {
+                // This carried exclusion does not overlap the current final
+                // block width, so it has no effect on this block layout.
+                continue;
+            }
+            initial_letter_active = true;
+            initial_letter_id = floatIds[i];
+            initial_letter_end_y = end_y;
+            initial_letter_x = x0;
+            initial_letter_width = x1 - x0;
+            initial_letter_is_right = is_right;
+            continue;
+        }
+        if ( fbox->getEffectiveNodeId() != el_floatBox ) {
+            crFatalError(149, "Saved float footprint node has unexpected type");
+        }
         // The floatBox rect values should be exactly the same as what was
         // used in the flow's _floats when rendering. We can check if this
         // is not the case (so a bug) by uncommenting a few things below.
@@ -7293,6 +7673,12 @@ void BlockFloatFootprint::store(ldomNode * node)
     else {
         RENDER_RECT_UNSET_FLAG(fmt, NO_CLEAR_OWN_FLOATS);
     }
+    if ( no_clear_own_initial_letter ) {
+        RENDER_RECT_SET_FLAG(fmt, NO_CLEAR_OWN_INITIAL_LETTER);
+    }
+    else {
+        RENDER_RECT_UNSET_FLAG(fmt, NO_CLEAR_OWN_INITIAL_LETTER);
+    }
     fmt.push();
 }
 
@@ -7308,8 +7694,18 @@ void BlockFloatFootprint::restore(ldomNode * node, int final_width)
         fmt.getTopRectsExcluded( left_w, left_h, right_w, right_h );
         fmt.getNextFloatMinYs( left_min_y, right_min_y );
         generateEmbeddedFloatsFromFootprints( final_width );
+        // No exact carried initial-letter was saved on this path. If there had
+        // been one earlier, getFloatFootprint() already degraded it into a
+        // full-width clear footprint before storing these generic top rects.
+        initial_letter_active = false;
+        initial_letter_id = 0;
+        initial_letter_end_y = 0;
+        initial_letter_x = 0;
+        initial_letter_width = 0;
+        initial_letter_is_right = false;
     }
     no_clear_own_floats = RENDER_RECT_HAS_FLAG(fmt, NO_CLEAR_OWN_FLOATS);
+    no_clear_own_initial_letter = RENDER_RECT_HAS_FLAG(fmt, NO_CLEAR_OWN_INITIAL_LETTER);
 }
 
 int BlockFloatFootprint::getTopShiftX(int final_width, bool get_right_shift)
@@ -7347,7 +7743,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         return;
 
     css_style_ref_t style = enode->getStyle();
-    lUInt16 nodeElementId = enode->getNodeId();
+    lUInt16 nodeElementId = enode->getEffectiveNodeId();
+    ldomNode * parent = enode->getParentNode();
 
     // <DocFragment NonLinear> in EPUBs are set "-cr-hint: non-linear", and so are 2nd++ <body> in FB2,
     // so they can start a new non-linear sequence/flow, that can be hidden from the normal paging flow.
@@ -7380,8 +7777,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
 
     // See if dir= attribute or CSS specified direction
     int direction = flow->getDirection();
-    if ( enode->hasAttribute( attr_dir ) ) {
-        lString32 dir = enode->getAttributeValueLC( attr_dir );
+    if ( enode->hasEffectiveAttribute( attr_dir ) ) {
+        lString32 dir = enode->getEffectiveAttributeValueLC( attr_dir );
         if ( dir == "rtl" ) {
             direction = REND_DIRECTION_RTL;
         }
@@ -7407,7 +7804,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
 
     // See if lang= attribute
     bool has_lang_attribute = false;
-    if ( enode->hasAttribute( attr_lang ) && !enode->getAttributeValue( attr_lang ).empty() ) {
+    if ( enode->hasEffectiveAttribute( attr_lang ) && !enode->getEffectiveAttributeValue( attr_lang ).empty() ) {
         // We'll probably have to check it is a valid lang specification
         // before overriding the upper one.
         //   lString32 lang = enode->getAttributeValue( attr_lang );
@@ -7478,21 +7875,20 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
     */
 
     // is this a floating float container (floatBox)?
-    bool is_floating = BLOCK_RENDERING(flags, FLOAT_FLOATBOXES) && enode->isFloatingBox();
-    bool is_floatbox_child = BLOCK_RENDERING(flags, FLOAT_FLOATBOXES)
-            && enode->getParentNode() && enode->getParentNode()->isFloatingBox();
+    bool is_floating = BLOCK_RENDERING(flags, FLOAT_FLOATBOXES) && enode->isEffectiveFloatingBox();
+    bool is_floatbox_child = BLOCK_RENDERING(flags, FLOAT_FLOATBOXES) && parent && parent->isEffectiveFloatingBox();
     // is this a inline block container (inlineBox)?
-    bool is_inline_box = enode->isBoxingInlineBox();
-    bool is_inline_box_child = enode->getParentNode() && enode->getParentNode()->isBoxingInlineBox();
+    bool is_inline_box = enode->isEffectiveBoxingInlineBox();
+    bool is_inline_box_child = parent && parent->isEffectiveBoxingInlineBox();
 
     // In the business of computing width and height, we should handle a bogus
     // embedded block (<inlineBox T="EmbeddedBlock">) (and its child) just
     // like any normal block element (taking the full width of its container
     // if no specified width, without the need to get its rendered width).
-    if ( is_inline_box && enode->isEmbeddedBlockBoxingInlineBox(true) ) {
+    if ( is_inline_box && enode->isEffectiveEmbeddedBlockBoxingInlineBox() ) {
         is_inline_box = false;
     }
-    if ( is_inline_box_child && enode->getParentNode()->isEmbeddedBlockBoxingInlineBox(true) ) {
+    if ( is_inline_box_child && parent->isEffectiveEmbeddedBlockBoxingInlineBox(true) ) {
         is_inline_box_child = false;
     }
 
@@ -7581,7 +7977,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
     // element wheree it is usually ignored
     bool is_boxing_elem = nodeElementId <= EL_BOXING_END && nodeElementId >= EL_BOXING_START;
     // Images needs some specific handling
-    bool is_image = enode->isImage();
+    bool is_image = enode->isEffectiveImage();
     // <HR> gets its style width, height and margin:auto no matter flags
     bool is_hr = nodeElementId == el_hr;
     // <EMPTY-LINE> block element with height added for empty lines in txt document
@@ -7594,10 +7990,57 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         // like it's just best to always force BR to be css_d_inline, which we do
         // in setNodeStyle(). So, we'll never meet any <BR> here.
 
-    // Get any style height to be ensured below (just before we add bottom
-    // padding when erm_block or erm_final)
-    // Otherwise, this block height will just be its rendered content height.
+    // We may ensure a style height below (just before we add bottom padding
+    // when erm_block or erm_final). Otherwise, this block height will just
+    // be its rendered content height.
+    // Note: we'll always use the height needed to show this block content
+    // without overflowing, even if we resolve a smaller height here.
     int style_h = -1;
+
+    // Resolve height:NN% when the parent content-box height is known. This
+    // both ensures the height of regular blocks and provides the base for
+    // nested percentage heights. In particular, when the formatter later
+    // meets a cover image in height:100% wrappers, it would not be able
+    // to easily recover that ancestor height: we keep/update it in FlowState
+    // while rendering the blocks so the formatter has it available.
+    int percent_height_base = -1;
+    int resolved_content_height = -1;
+    int page_style_height_limit = -1; // we may cap style_h to this when done
+    if ( style->height.type == css_val_percent ) {
+        int parent_percent_height_base = flow->getPercentHeightBase();
+        if ( parent_percent_height_base >= 0 ) {
+            resolved_content_height = lengthToPx(enode, style->height, parent_percent_height_base);
+        }
+    }
+    else if ( style->height.type != css_val_unspecified &&
+              ( BLOCK_RENDERING(flags, ALLOW_STYLE_W_H_ABSOLUTE_UNITS) ||
+                style->height.type == css_val_screen_px ||
+                is_length_relative_unit(style->height.type) ) ) {
+        resolved_content_height = lengthToPx(enode, style->height, 0);
+    }
+    if ( resolved_content_height >= 0 ) {
+        if ( style->box_sizing != css_bs_content_box ) { // border-box height
+            resolved_content_height -= padding_top + padding_bottom;
+            if ( resolved_content_height < 0 ) {
+                resolved_content_height = 0;
+            }
+        }
+        // The formatter later caps images to this same page budget. Cap this
+        // base too: otherwise a large percentage image would first resolve
+        // large, then shrink proportionally and get a different width.
+        int max_usable_height = flow->getPageHeight() - enode->getSurroundingAddedHeight(false);
+        if ( max_usable_height < 0 ) {
+            max_usable_height = 0;
+        }
+        if ( resolved_content_height > max_usable_height ) {
+            resolved_content_height = max_usable_height;
+        }
+        percent_height_base = resolved_content_height;
+        page_style_height_limit = max_usable_height + padding_top + padding_bottom;
+    }
+
+    // Get any style height to ensure. For height:NN%, use the just-resolved
+    // content-box height; for other values, use the usual CSS length handling.
     if ( is_floating || is_inline_box ) {
         // Nothing special to do: the child style height will be
         // enforced by subcall to renderBlockElement(child)
@@ -7606,32 +8049,18 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         // We always use the style height for <HR>, to actually have a height to fill
         // with its color (as some of our css files render them via height)
         css_length_t style_height = style->height;
-        // If css_generic_fit_content, nothing to do, it is our default behaviour
         if ( is_empty_line_elem && style_height.type == css_val_unspecified ) {
             // No height specified: default to line-height, just like
             // if it were rendered final.
-            int line_h;
-            if ( style->line_height.type == css_val_unspecified &&
-                        style->line_height.value == css_generic_normal ) {
-                line_h = enode->getFont()->getHeight(); // line-height: normal
-            }
-            else {
-                // In all other cases (%, em, unitless/unspecified), we can just
-                // scale 'em', and use the computed value for absolute sized
-                // values and 'rem' (related to root element font size).
-                line_h = lengthToPx(enode, style->line_height, em, em, true);
-            }
-            // Scale line_h according to document's _interlineScaleFactor, but
-            // not if it was already in screen_px, which means it has already
-            // been scaled (in setNodeStyle() when inherited).
-            int interline_scale_factor = enode->getDocument()->getInterlineScaleFactor();
-            if (style->line_height.type != css_val_screen_px && interline_scale_factor != INTERLINE_SCALE_FACTOR_NO_SCALE)
-                line_h = (line_h * interline_scale_factor) >> INTERLINE_SCALE_FACTOR_SHIFT;
-            style_height.value = line_h;
+            style_height.value = getLineHeightPx(enode, style.get(), enode->getFont());
             style_height.type = css_val_screen_px;
         }
-        // We don't have a container height to apply heights in %, so ignore them
-        if ( style_height.type != css_val_unspecified && style_height.type != css_val_percent ) {
+        if ( style_height.type == css_val_percent ) {
+            if ( resolved_content_height >= 0 ) {
+                style_h = resolved_content_height + padding_top + padding_bottom;
+            }
+        }
+        else if ( style_height.type != css_val_unspecified ) {
             if ( BLOCK_RENDERING(flags, ALLOW_STYLE_W_H_ABSOLUTE_UNITS) ||
                  style_height.type == css_val_screen_px ||
                  is_length_relative_unit(style_height.type) ||
@@ -7647,7 +8076,9 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 }
             }
         }
-        // Note: we'll always use the height needed to show this block content without overflowing
+        // css_val_unspecified + css_generic_fit_content needs nothing done:
+        // it is our default behaviour.
+
         css_length_t style_max_height = style->max_height;
         if ( style_max_height.type != css_val_unspecified &&
              style_max_height.type != css_val_percent &&
@@ -7680,6 +8111,11 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 }
             }
         }
+    }
+    // Don't let this height's empty fill exceed the same page budget used
+    // for the percentage base.
+    if ( page_style_height_limit >= 0 && style_h > page_style_height_limit ) {
+        style_h = page_style_height_limit;
     }
 
     // Compute this block width
@@ -7852,7 +8288,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         // width, they should stick to the image.
         int img_width = 0;
         int img_height = 0;
-        getStyledImageSize( enode, img_width, img_height, container_width, -1, true );
+        getStyledImageSize( enode, img_width, img_height, container_width, flow->getPercentHeightBase(), true );
         // Not mentionned in the CSS2 specs, but browsers do apply any padding between the image and its borders
         width = padding_left + img_width + padding_right;
         // In case style's width and height were in %, update them to the computed value
@@ -7905,8 +8341,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 table_shrink_to_fit = true;
             }
             else if ( is_fit_content_width ) {
-				// Also only if ENSURE_STYLE_WIDTH as we may prefer having
-				// full width text blocks to not waste reading width with blank areas.
+                // Also only if ENSURE_STYLE_WIDTH as we may prefer having
+                // full width text blocks to not waste reading width with blank areas.
                 if ( BLOCK_RENDERING(flags, ENSURE_STYLE_WIDTH) )
                     apply_style_width = true;
             }
@@ -7941,7 +8377,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 // should have it used - but we don't, to not complexify out table
                 // rendering algorithm
             }
-            else if ( style->box_sizing == css_bs_content_box && !is_fit_content_width ) {
+            else if ( style->box_sizing == css_bs_content_box || is_fit_content_width ) {
                 // If W3C box model requested, CSS width specifies the width
                 // of the content box.
                 // In crengine, the width we deal with is the border box, so we
@@ -8174,8 +8610,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     // https://html.spec.whatwg.org/multipage/rendering.html#align-descendants
                     // An align= should not impact the positionning of its node, only of its
                     // descendants, so we here need to look at the style of the parent.
-                    if ( enode->getParentNode() ) {
-                        css_style_ref_t pstyle = enode->getParentNode()->getStyle();
+                    if ( parent ) {
+                        css_style_ref_t pstyle = parent->getStyle();
                         if (pstyle->text_align >= css_ta_html_align_left && pstyle->text_align <= css_ta_html_align_center) {
                             // Our parent is, or is a descendant of, a <center> or a <div align="left/center/right">
                             // (and had not had this fact overridden by any classic text-align. In Firefox and
@@ -8260,8 +8696,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         // We'll push it immediately below
         no_margin_collapse = true;
     }
-    else if ( flow->getCurrentLevel() == 1 && (enode->getParentNode()->isFloatingBox() ||
-                                               enode->getParentNode()->isBoxingInlineBox()) ) {
+    else if ( flow->getCurrentLevel() == 1 && parent && (parent->isEffectiveFloatingBox() ||
+                                               parent->isEffectiveBoxingInlineBox()) ) {
         // The inner margin of the real float element (the single child of a floatBox)
         // have to be pushed and not collapse with outer margins so they can
         // get accounted in the float height.
@@ -8286,6 +8722,15 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         // This flag is set when frontend activates "Hide non-linear fragments": we need such non-linear
         // sequences to be on individual pages, to be able to hide such pages from the normal paging flow.
         break_before = RN_SPLIT_ALWAYS;
+    }
+
+    // If we have a carried initial-letter still active, and we meet a block
+    // with HasFirstLetter (which may or may not be an initial-letter), clear
+    // that initial-letter (per-specs if initial-letter, otherwise not, but
+    // simpler to not check if it is (which is expensive) and do it in all
+    // cases, probably for the best).
+    if ( flow->hasCarriedInitialLetter() && enode->hasAttribute(attr_HasFirstLetter) ) {
+        flow->advancePastCarriedInitialLetter();
     }
 
     if ( no_margin_collapse ) {
@@ -8368,8 +8813,9 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         case erm_table:
             {
                 // As we don't support laying tables aside floats, just clear
-                // all floats and push all margins
+                // all floats, pass by any initial letter, and push all margins
                 flow->clearFloats( css_c_both );
+                flow->advancePastCarriedInitialLetter();
                 flow->pushVerticalMargin();
 
                 // We need to update the RenderRectAccessor() as renderTable will
@@ -8394,8 +8840,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 int table_width = width;
                 int fitted_width = -1;
                 bool is_ruby_table = false;
-                if ( enode->getParentNode()->isBoxingInlineBox() && enode->getParentNode()->getParentNode()
-                        && enode->getParentNode()->getParentNode()->getStyle()->display == css_d_ruby ) {
+                if ( parent && parent->isEffectiveBoxingInlineBox() && parent->getEffectiveParentNode()
+                        && parent->getEffectiveParentNode()->getStyle()->display == css_d_ruby ) {
                     is_ruby_table = true;
                 }
                 // renderTable has not been updated to use 'flow', and it looks
@@ -8433,8 +8879,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     }
                     else {
                         // No margin auto, see if any HTML align=left/right/center (as done above)
-                        if ( enode->getParentNode() ) {
-                            css_style_ref_t pstyle = enode->getParentNode()->getStyle();
+                        if ( parent ) {
+                            css_style_ref_t pstyle = parent->getStyle();
                             if (pstyle->text_align >= css_ta_html_align_left && pstyle->text_align <= css_ta_html_align_center) {
                                 if ( pstyle->text_align == css_ta_html_align_center )
                                     shift_x = (width - table_width)/2;
@@ -8551,7 +8997,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                        usable_overflow_reset_left, usable_overflow_reset_right,
                        break_inside==RN_SPLIT_AVOID,
                        direction,
-                       has_lang_attribute ? enode->getDataIndex() : -1);
+                       has_lang_attribute ? enode->getDataIndex() : -1,
+                       percent_height_base);
 
                 if (padding_top>0) {
                     // This may push accumulated vertical margin
@@ -8577,8 +9024,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     if ( child->isText() ) {
                         // We may occasionally let empty text nodes among block elements,
                         // just skip them
-                        lString32 s = child->getText();
-                        if ( IsEmptySpace(s.c_str(), s.length() ) )
+                        if ( child->isWhitespaceText() )
                             continue;
                         crFatalError(144, "Attempting to render non-empty Text node");
                     }
@@ -8675,7 +9121,9 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     flow->getPageContext()->leaveFootNote();
 
                 if (style_h >= 0) {
-                    current_h = flow->getCurrentRelativeY() + padding_bottom;
+                    // addContentSpace() will push a pending child margin before adding fill,
+                    // so account for it when computing that fill.
+                    current_h = flow->getCurrentRelativeY() + flow->getCurrentVerticalMargin() + padding_bottom;
                     int pad_h = style_h - current_h;
                     if (pad_h > 0) {
                         if (pad_h > flow->getPageHeight()) // don't pad more than one page height
@@ -8870,8 +9318,10 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 // margin now (and not delay it to the first addContentLine()).
                 // This can mess with proper margins collapsing if we were to
                 // output no content (we don't know that yet).
-                // So, do it only if we have floats.
-                if ( flow->hasActiveFloats() )
+                // So, do it only if we have an active float footprint:
+                // renderFinalBlock() must see the final post-margin absolute y
+                // before it stores that footprint's geometry.
+                if ( flow->hasActiveFloatFootprint() )
                     flow->pushVerticalMargin();
 
                 int inner_width = width - padding_left - padding_right;
@@ -8960,6 +9410,10 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 }
                 fmt.setUsableLeftOverflow( usable_overflow_left );
                 fmt.setUsableRightOverflow( usable_overflow_right );
+                // For an erm_final image, its height:NN% uses the parent level base;
+                // a normal final block provides its own content-box base to its inline images.
+                int final_percent_height_base = is_image ? flow->getPercentHeightBase() : percent_height_base;
+                fmt.setPercentHeightBase(final_percent_height_base);
                 // Done with updating RenderRectAccessor fields, have them saved
                 fmt.push();
                 // (These setInner* needs to be set before creating float_footprint if
@@ -8983,6 +9437,69 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 int final_h = enode->renderFinalBlock( txform, &fmt, inner_width, &float_footprint );
                 int final_min_y = float_footprint.getFinalMinY();
                 int final_max_y = float_footprint.getFinalMaxY();
+
+                lUInt32 carried_initial_letter_id = 0;
+                int carried_initial_letter_end_y = 0;
+                if ( float_footprint.formatted_initial_letter_id ) {
+                    // An initial-letter was discovered while formatting this block.
+                    // Emit any pending margin now (it would be done anyway when
+                    // AddContent*() the first content of this final block) before
+                    // recording the exclusion endpoint (this ensures that from now
+                    // on, all relevant coordinates - the final text top and the
+                    // initial-letter end y are in the same flow coordinate space,
+                    // and we can compute diffs).
+                    int next_split_before_flag = RN_SPLIT_AUTO;
+                    if ( padding_top == 0 && !isFootNoteBody && txform->GetLineCount() > 0
+                                          && (txform->GetLineInfo(0)->flags & LTEXT_LINE_SPLIT_AVOID_BEFORE) ) {
+                        next_split_before_flag = RN_SPLIT_AVOID;
+                    }
+                    flow->pushVerticalMargin(next_split_before_flag);
+
+                    ldomNode * initial_letter_inline_box = getInitialLetterInlineBoxById(enode->getDocument(),
+                                                                    float_footprint.formatted_initial_letter_id);
+                    if ( initial_letter_inline_box ) {
+                        // Initial-letter ink can extend beyond the formatter's own line box height,
+                        // so grow the final block overflow if that happens. As we can only get that
+                        // ink rect in abs coordinates, we must get our final rect abs coordinates
+                        // too (at this time, its x/y are set - they may be shifted later, but so
+                        // would the inlineBox: their difference will stay the same).
+                        lvRect final_abs_rect;
+                        enode->getAbsRect(final_abs_rect, true);
+                        lvRect initial_letter_abs_rect;
+                        if ( !getInitialLetterInlineBoxInkRect(initial_letter_inline_box, initial_letter_abs_rect) ) {
+                            // Fallback to the host inlineBox rect when precise ink geometry cannot be rebuilt;
+                            // it is less exact but still provides a safe conservative overflow bound.
+                            initial_letter_inline_box->getAbsRect(initial_letter_abs_rect);
+                        }
+                        int initial_letter_top = initial_letter_abs_rect.top - final_abs_rect.top;
+                        int initial_letter_bottom = initial_letter_abs_rect.bottom - final_abs_rect.top;
+                        if ( initial_letter_top < final_min_y ) {
+                            final_min_y = initial_letter_top;
+                        }
+                        if ( initial_letter_bottom > final_max_y ) {
+                            final_max_y = initial_letter_bottom;
+                        }
+                        // If formatting reported that our initial letter inline box overflows
+                        // its own rect, its exclusion must be carried onto following blocks.
+                        // (The above is about top and bottom ink overflows, used for drawing it,
+                        // this one is about the exclusion area affecting next rendering.)
+                        if ( float_footprint.formatted_initial_letter_carry_on ) {
+                            int final_text_top_in_flow = flow->getCurrentAbsoluteY() + padding_top;
+                            // Matches getFloatFootprint()'s top_y: convert between FlowState y-space
+                            // and the final block-local y-space used in BlockFloatFootprint.
+                            carried_initial_letter_id = float_footprint.formatted_initial_letter_id;
+                            carried_initial_letter_end_y = final_text_top_in_flow
+                                                         + float_footprint.formatted_initial_letter_carry_end_y;
+                            // We'll activate this (with flow->setCarriedInitialLetterExclusion()) below
+                            // when we are done with adding the lines (otherwise, its generic handling,
+                            // when AddContentLine() the first line, would wrongly add SPLIT_BEFORE_AVOID
+                            // to it; lvtextfm has itself set the correct SPLIT_BEFORE_AVOID on its
+                            // own lines passed by the initial letter exclusion).
+                        }
+                    }
+                }
+                // (If a previous carried exclusion has been passed over after this block height,
+                // it will be reset by any flow->addContent*() done below.)
 
                 flow->getPageContext()->updateRenderProgress(1);
                 #ifdef DEBUG_DUMP_ENABLED
@@ -9154,6 +9671,10 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     }
                 }
 
+                if ( carried_initial_letter_id ) {
+                    flow->setCarriedInitialLetterExclusion(carried_initial_letter_id, carried_initial_letter_end_y);
+                }
+
                 // Leave footnote body before style height and padding, to get
                 // rid of them and have lean in-page footnotes
                 if ( isFootNoteBody )
@@ -9256,861 +9777,6 @@ int renderBlockElement( LVRendPageContext & context, ldomNode * enode, int x, in
                                         direction, baseline, enode->getDocument()->getRenderBlockRenderingFlags() );
 }
 
-//draw border lines,support color,width,all styles, not support border-collapse
-void DrawBorder(ldomNode *enode,LVDrawBuf & drawbuf,int x0,int y0,int doc_x,int doc_y,RenderRectAccessor fmt)
-{
-    css_style_ref_t style = enode->getStyle();
-    bool hastopBorder = (style->border_style_top >=css_border_solid);
-    bool hasrightBorder = (style->border_style_right >=css_border_solid);
-    bool hasbottomBorder = (style->border_style_bottom >=css_border_solid);
-    bool hasleftBorder = (style->border_style_left >=css_border_solid);
-
-    // Check for explicit 'border-width: 0' which means no border.
-    css_length_t bw;
-    bw = style->border_width[0];
-    hastopBorder = hastopBorder & !(bw.value == 0 && bw.type > css_val_unspecified);
-    bw = style->border_width[1];
-    hasrightBorder = hasrightBorder & !(bw.value == 0 && bw.type > css_val_unspecified);
-    bw = style->border_width[2];
-    hasbottomBorder = hasbottomBorder & !(bw.value == 0 && bw.type > css_val_unspecified);
-    bw = style->border_width[3];
-    hasleftBorder = hasleftBorder & !(bw.value == 0 && bw.type > css_val_unspecified);
-
-    // We have css_val_unspecified only when css_generic_currentcolor, and we should use the current text color.
-    // If it is transparent, we have nothing to draw.
-    lUInt32 topBordercolor = style->border_color[0].type != css_val_unspecified ? style->border_color[0].value : style->color.value;
-    hastopBorder = hastopBorder & !IS_COLOR_FULLY_TRANSPARENT(topBordercolor);
-    lUInt32 rightBordercolor = style->border_color[1].type != css_val_unspecified ? style->border_color[1].value : style->color.value;
-    hasrightBorder = hasrightBorder & !IS_COLOR_FULLY_TRANSPARENT(rightBordercolor);
-    lUInt32 bottomBordercolor = style->border_color[2].type != css_val_unspecified ? style->border_color[2].value : style->color.value;
-    hasbottomBorder = hasbottomBorder & !IS_COLOR_FULLY_TRANSPARENT(bottomBordercolor);
-    lUInt32 leftBordercolor = style->border_color[3].type != css_val_unspecified ? style->border_color[3].value : style->color.value;
-    hasleftBorder = hasleftBorder & !IS_COLOR_FULLY_TRANSPARENT(leftBordercolor);
-
-    if (hasbottomBorder || hasleftBorder || hasrightBorder || hastopBorder) {
-        lUInt32 shadecolor=0x555555;
-        lUInt32 lightcolor=0xAAAAAA;
-        int width = 0; // values in % are invalid for borders, so we shouldn't get any
-        int topBorderwidth = lengthToPx(enode, style->border_width[0],width);
-        topBorderwidth = topBorderwidth!=0 ? topBorderwidth : DEFAULT_BORDER_WIDTH;
-        int rightBorderwidth = lengthToPx(enode, style->border_width[1],width);
-        rightBorderwidth = rightBorderwidth!=0 ? rightBorderwidth : DEFAULT_BORDER_WIDTH;
-        int bottomBorderwidth = lengthToPx(enode, style->border_width[2],width);
-        bottomBorderwidth = bottomBorderwidth!=0 ? bottomBorderwidth : DEFAULT_BORDER_WIDTH;
-        int leftBorderwidth = lengthToPx(enode, style->border_width[3],width);
-        leftBorderwidth = leftBorderwidth!=0 ? leftBorderwidth : DEFAULT_BORDER_WIDTH;
-        int tbw=topBorderwidth,rbw=rightBorderwidth,bbw=bottomBorderwidth,lbw=leftBorderwidth;
-        if (hastopBorder) {
-            int dot=1,interval=0;//default style
-            topBorderwidth=tbw;
-            rightBorderwidth=rbw;
-            // bottomBorderwidth=bbw; // (not used)
-            leftBorderwidth=lbw;
-            {
-                lUInt32 r,g,b,o;
-                r=g=b=o=topBordercolor;
-                r=r>>16&0xff;
-                g=g>>8&0xff;
-                b=b&0xff;
-                o=o&0xFF000000;
-                shadecolor=o|(r*160/255)<<16|(g*160/255)<<8|b*160/255;
-                lightcolor=topBordercolor;
-                if ( (topBordercolor & 0xFFFFFF) == 0 ) {
-                    shadecolor = o|0x4c4c4c; // Firefox uses these values when color is real black 0x000000 (but not if 0x010101)
-                    lightcolor = o|0xb2b2b2;
-                }
-            }
-            int left=1,right=1;
-            left=(hasleftBorder)?0:1;
-            right=(hasrightBorder)?0:1;
-            left=(style->border_style_left==css_border_dotted||style->border_style_left==css_border_dashed)?0:left;
-            right=(style->border_style_right==css_border_dotted||style->border_style_right==css_border_dashed)?0:right;
-            lvPoint leftpoint1=lvPoint(x0+doc_x,y0+doc_y),
-                    leftpoint2=lvPoint(x0+doc_x,y0+doc_y+0.5*topBorderwidth),
-                    leftpoint3=lvPoint(x0+doc_x,doc_y+y0+topBorderwidth),
-                    rightpoint1=lvPoint(x0+doc_x+fmt.getWidth()-1,doc_y+y0),
-                    rightpoint2=lvPoint(x0+doc_x+fmt.getWidth()-1,doc_y+y0+0.5*topBorderwidth),
-                    rightpoint3=lvPoint(x0+doc_x+fmt.getWidth()-1,doc_y+y0+topBorderwidth);
-            double leftrate=1,rightrate=1;
-            if (left==0) {
-                leftpoint1.x=x0+doc_x;
-                leftpoint1.y=doc_y+y0;
-                leftpoint2.x=x0+doc_x+0.5*leftBorderwidth;
-                leftpoint2.y=doc_y+y0+0.5*topBorderwidth;
-                leftpoint3.x=x0+doc_x+leftBorderwidth;
-                leftpoint3.y=doc_y+y0+topBorderwidth;
-            }else leftBorderwidth=0;
-            leftrate=(double)leftBorderwidth/(double)topBorderwidth;
-            if (right==0) {
-                rightpoint1.x=x0+doc_x+fmt.getWidth()-1;
-                rightpoint1.y=doc_y+y0;
-                rightpoint2.x=x0+doc_x+fmt.getWidth()-1-0.5*rightBorderwidth;
-                rightpoint2.y=doc_y+y0+0.5*topBorderwidth;
-                rightpoint3.x=x0+doc_x+fmt.getWidth()-1-rightBorderwidth;
-                rightpoint3.y=doc_y+y0+topBorderwidth;
-            } else rightBorderwidth=0;
-            rightrate=(double)rightBorderwidth/(double)topBorderwidth;
-            switch (style->border_style_top){
-                case css_border_dotted:
-                    dot=interval=topBorderwidth;
-                    for(int i=0;i<leftpoint3.y-leftpoint1.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y+i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y+i+1, topBordercolor,dot,interval,0);}
-                    break;
-                case css_border_dashed:
-                    dot=3*topBorderwidth;
-                    interval=3*topBorderwidth;
-                    for(int i=0;i<leftpoint3.y-leftpoint1.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y+i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y+i+1, topBordercolor,dot,interval,0);}
-                    break;
-                case css_border_solid:
-                    for(int i=0;i<leftpoint3.y-leftpoint1.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y+i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y+i+1, topBordercolor,dot,interval,0);}
-                    break;
-                case css_border_double:
-                    for(int i=0;i<=(leftpoint2.y-leftpoint1.y)/(leftpoint2.y-leftpoint1.y>2?3:2);i++)
-                    {drawbuf.FillRect(leftpoint1.x+i*leftrate, leftpoint1.y+i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y+i+1, topBordercolor);}
-                    for(int i=0;i<=(leftpoint3.y-leftpoint2.y)/(leftpoint3.y-leftpoint2.y>2?3:2);i++)
-                    {drawbuf.FillRect(leftpoint3.x-i*leftrate, leftpoint3.y-i, rightpoint3.x+i*rightrate+1,
-                                      rightpoint3.y-i+1, topBordercolor);}
-                    break;
-                case css_border_groove:
-                    for(int i=0;i<=leftpoint2.y-leftpoint1.y;i++)
-                    {drawbuf.FillRect(leftpoint1.x+i*leftrate, leftpoint1.y+i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y+i+1, shadecolor);}
-                    for(int i=0;i<leftpoint3.y-leftpoint2.y;i++)
-                    {drawbuf.FillRect(leftpoint2.x+i*leftrate, leftpoint2.y+i, rightpoint2.x-i*rightrate+1,
-                                      rightpoint2.y+i+1, lightcolor);}
-                    break;
-                case css_border_inset:
-                    for(int i=0;i<leftpoint3.y-leftpoint1.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y+i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y+i+1, shadecolor,dot,interval,0);}
-                    break;
-                case css_border_outset:
-                    for(int i=0;i<leftpoint3.y-leftpoint1.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y+i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y+i+1, lightcolor,dot,interval,0);}
-                    break;
-                case css_border_ridge:
-                    for(int i=0;i<=leftpoint2.y-leftpoint1.y;i++)
-                    {drawbuf.FillRect(leftpoint1.x+i*leftrate, leftpoint1.y+i, rightpoint1.x-i*rightrate+1,
-                                     rightpoint1.y+i+1, lightcolor);}
-                    for(int i=0;i<leftpoint3.y-leftpoint2.y;i++)
-                    {drawbuf.FillRect(leftpoint2.x+i*leftrate, leftpoint2.y+i, rightpoint2.x-i*rightrate+1,
-                                      rightpoint2.y+i+1, shadecolor);}
-                    break;
-                default:
-                    break;
-            }
-        }
-        //right
-        if (hasrightBorder) {
-            int dot=1,interval=0;//default style
-            topBorderwidth=tbw;
-            rightBorderwidth=rbw;
-            bottomBorderwidth=bbw;
-            // leftBorderwidth=lbw; // (not used)
-            {
-                lUInt32 r,g,b,o;
-                r=g=b=o=rightBordercolor;
-                r=r>>16&0xff;
-                g=g>>8&0xff;
-                b=b&0xff;
-                o=o&0xFF000000;
-                shadecolor=o|(r*160/255)<<16|(g*160/255)<<8|b*160/255;
-                lightcolor=rightBordercolor;
-                if ( (rightBordercolor & 0xFFFFFF) == 0 ) {
-                    shadecolor = o|0x4c4c4c;
-                    lightcolor = o|0xb2b2b2;
-                }
-            }
-            int up=1,down=1;
-            up=(hastopBorder)?0:1;
-            down=(hasbottomBorder)?0:1;
-            up=(style->border_style_top==css_border_dotted||style->border_style_top==css_border_dashed)?1:up;
-            down=(style->border_style_bottom==css_border_dotted||style->border_style_bottom==css_border_dashed)?1:down;
-            lvPoint toppoint1=lvPoint(x0+doc_x+fmt.getWidth()-1,doc_y+y0),
-                    toppoint2=lvPoint(x0+doc_x+fmt.getWidth()-1-0.5*rightBorderwidth,doc_y+y0),
-                    toppoint3=lvPoint(x0+doc_x+fmt.getWidth()-1-rightBorderwidth,doc_y+y0),
-                    bottompoint1=lvPoint(x0+doc_x+fmt.getWidth()-1,doc_y+y0+fmt.getHeight()-1),
-                    bottompoint2=lvPoint(x0+doc_x+fmt.getWidth()-1-0.5*rightBorderwidth,doc_y+y0+fmt.getHeight()-1),
-                    bottompoint3=lvPoint(x0+doc_x+fmt.getWidth()-1-rightBorderwidth,doc_y+y0+fmt.getHeight()-1);
-            double toprate=1,bottomrate=1;
-            if (up==0) {
-                toppoint3.y=doc_y+y0+topBorderwidth;
-                toppoint2.y=doc_y+y0+0.5*topBorderwidth;
-            } else topBorderwidth=0;
-            toprate=(double)topBorderwidth/(double)rightBorderwidth;
-            if (down==0) {
-                bottompoint3.y=y0+doc_y+fmt.getHeight()-1-bottomBorderwidth;
-                bottompoint2.y=y0+doc_y+fmt.getHeight()-1-0.5*bottomBorderwidth;
-            } else bottomBorderwidth=0;
-            bottomrate=(double)bottomBorderwidth/(double)rightBorderwidth;
-            switch (style->border_style_right){
-                case css_border_dotted:
-                    dot=interval=rightBorderwidth;
-                    for (int i=0;i<toppoint1.x-toppoint3.x;i++){
-                        drawbuf.DrawLine(toppoint1.x-i,toppoint1.y+i*toprate,bottompoint1.x-i+1,
-                                         bottompoint1.y-i*bottomrate+1, rightBordercolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_dashed:
-                    dot=3*rightBorderwidth;
-                    interval=3*rightBorderwidth;
-                    for (int i=0;i<toppoint1.x-toppoint3.x;i++){
-                        drawbuf.DrawLine(toppoint1.x-i,toppoint1.y+i*toprate,bottompoint1.x-i+1,
-                                         bottompoint1.y-i*bottomrate+1, rightBordercolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_solid:
-                    for (int i=0;i<toppoint1.x-toppoint3.x;i++){
-                        drawbuf.DrawLine(toppoint1.x-i,toppoint1.y+i*toprate,bottompoint1.x-i+1,
-                                         bottompoint1.y-i*bottomrate+1, rightBordercolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_double:
-                    for (int i=0;i<=(toppoint1.x-toppoint2.x)/(toppoint1.x-toppoint2.x>2?3:2);i++){
-                        drawbuf.FillRect(toppoint1.x-i,toppoint1.y+i*toprate,bottompoint1.x-i+1,
-                                         bottompoint1.y-i*bottomrate+1, rightBordercolor);
-                    }
-                    for (int i=0;i<=(toppoint2.x-toppoint3.x)/(toppoint2.x-toppoint3.x>2?3:2);i++){
-                        drawbuf.FillRect(toppoint3.x+i,toppoint3.y-i*toprate,bottompoint3.x+i+1,
-                                         bottompoint3.y+i*bottomrate+1, rightBordercolor);
-                    }
-                    break;
-                case css_border_groove:
-                    for (int i=0;i<toppoint1.x-toppoint2.x;i++){
-                        drawbuf.FillRect(toppoint1.x-i,toppoint1.y+i*toprate,bottompoint1.x-i+1,
-                                         bottompoint1.y-i*bottomrate+1, lightcolor);
-                    }
-                    for (int i=0;i<=toppoint2.x-toppoint3.x;i++){
-                        drawbuf.FillRect(toppoint2.x-i,toppoint2.y+i*toprate,bottompoint2.x-i+1,
-                                         bottompoint2.y-i*bottomrate+1, shadecolor);
-                    }
-                    break;
-                case css_border_inset:
-                    for (int i=0;i<toppoint1.x-toppoint3.x;i++){
-                        drawbuf.DrawLine(toppoint1.x-i,toppoint1.y+i*toprate,bottompoint1.x-i+1,
-                                         bottompoint1.y-i*bottomrate+1, lightcolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_outset:
-                    for (int i=0;i<toppoint1.x-toppoint3.x;i++){
-                        drawbuf.DrawLine(toppoint1.x-i,toppoint1.y+i*toprate,bottompoint1.x-i+1,
-                                         bottompoint1.y-i*bottomrate+1, shadecolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_ridge:
-                    for (int i=0;i<toppoint1.x-toppoint2.x;i++){
-                        drawbuf.FillRect(toppoint1.x-i,toppoint1.y+i*toprate,bottompoint1.x-i+1,
-                                         bottompoint1.y-i*bottomrate+1, shadecolor);
-                    }
-                    for (int i=0;i<=toppoint2.x-toppoint3.x;i++){
-                        drawbuf.FillRect(toppoint2.x-i,toppoint2.y+i*toprate,bottompoint2.x-i+1,
-                                         bottompoint2.y-i*bottomrate+1,lightcolor);
-                    }
-                    break;
-                default:break;
-            }
-        }
-        //bottom
-        if (hasbottomBorder) {
-            int dot=1,interval=0;//default style
-            // topBorderwidth=tbw; // (not used)
-            rightBorderwidth=rbw;
-            bottomBorderwidth=bbw;
-            leftBorderwidth=lbw;
-            {
-                lUInt32 r,g,b,o;
-                r=g=b=o=bottomBordercolor;
-                r=r>>16&0xff;
-                g=g>>8&0xff;
-                b=b&0xff;
-                o=o&0xFF000000;
-                shadecolor=o|(r*160/255)<<16|(g*160/255)<<8|b*160/255;
-                lightcolor=bottomBordercolor;
-                if ( (bottomBordercolor & 0xFFFFFF) == 0 ) {
-                    shadecolor = o|0x4c4c4c;
-                    lightcolor = o|0xb2b2b2;
-                }
-            }
-            int left=1,right=1;
-            left=(hasleftBorder)?0:1;
-            right=(hasrightBorder)?0:1;
-            left=(style->border_style_left==css_border_dotted||style->border_style_left==css_border_dashed)?1:left;
-            right=(style->border_style_right==css_border_dotted||style->border_style_right==css_border_dashed)?1:right;
-            lvPoint leftpoint1=lvPoint(x0+doc_x,y0+doc_y+fmt.getHeight()-1),
-                    leftpoint2=lvPoint(x0+doc_x,y0+doc_y-0.5*bottomBorderwidth+fmt.getHeight()-1),
-                    leftpoint3=lvPoint(x0+doc_x,doc_y+y0+fmt.getHeight()-1-bottomBorderwidth),
-                    rightpoint1=lvPoint(x0+doc_x+fmt.getWidth()-1,doc_y+y0+fmt.getHeight()-1),
-                    rightpoint2=lvPoint(x0+doc_x+fmt.getWidth()-1,doc_y+y0+fmt.getHeight()-1-0.5*bottomBorderwidth),
-                    rightpoint3=lvPoint(x0+doc_x+fmt.getWidth()-1,doc_y+y0+fmt.getHeight()-1-bottomBorderwidth);
-            double leftrate=1,rightrate=1;
-            if (left==0) {
-                leftpoint3.x=x0+doc_x+leftBorderwidth;
-                leftpoint2.x=x0+doc_x+0.5*leftBorderwidth;
-            }else leftBorderwidth=0;
-            leftrate=(double)leftBorderwidth/(double)bottomBorderwidth;
-            if (right==0) {
-                rightpoint3.x=x0+doc_x+fmt.getWidth()-1-rightBorderwidth;
-                rightpoint2.x=x0+doc_x+fmt.getWidth()-1-0.5*rightBorderwidth;
-            } else rightBorderwidth=0;
-            rightrate=(double)rightBorderwidth/(double)bottomBorderwidth;
-            switch (style->border_style_bottom){
-                case css_border_dotted:
-                    dot=interval=bottomBorderwidth;
-                    for(int i=0;i<leftpoint1.y-leftpoint3.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y-i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y-i+1, bottomBordercolor,dot,interval,0);}
-                    break;
-                case css_border_dashed:
-                    dot=3*bottomBorderwidth;
-                    interval=3*bottomBorderwidth;
-                    for(int i=0;i<leftpoint1.y-leftpoint3.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y-i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y-i+1, bottomBordercolor,dot,interval,0);}
-                    break;
-                case css_border_solid:
-                    for(int i=0;i<leftpoint1.y-leftpoint3.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y-i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y-i+1, bottomBordercolor,dot,interval,0);}
-                    break;
-                case css_border_double:
-                    for(int i=0;i<=(leftpoint1.y-leftpoint2.y)/(leftpoint1.y-leftpoint2.y>2?3:2);i++)
-                    {drawbuf.FillRect(leftpoint1.x+i*leftrate, leftpoint1.y-i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y-i+1, bottomBordercolor);}
-                    for(int i=0;i<=(leftpoint2.y-leftpoint3.y)/(leftpoint2.y-leftpoint3.y>2?3:2);i++)
-                    {drawbuf.FillRect(leftpoint3.x-i*leftrate, leftpoint3.y+i, rightpoint3.x+i*rightrate+1,
-                                      rightpoint3.y+i+1, bottomBordercolor);}
-                    break;
-                case css_border_groove:
-                    for(int i=0;i<=leftpoint1.y-leftpoint2.y;i++)
-                    {drawbuf.FillRect(leftpoint1.x+i*leftrate, leftpoint1.y-i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y-i+1, lightcolor);}
-                    for(int i=0;i<leftpoint2.y-leftpoint3.y;i++)
-                    {drawbuf.FillRect(leftpoint2.x+i*leftrate, leftpoint2.y-i, rightpoint2.x-i*rightrate+1,
-                                      rightpoint2.y-i+1, shadecolor);}
-                    break;
-                case css_border_inset:
-                    for(int i=0;i<leftpoint1.y-leftpoint3.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y-i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y-i+1, lightcolor,dot,interval,0);}
-                    break;
-                case css_border_outset:
-                    for(int i=0;i<leftpoint1.y-leftpoint3.y;i++)
-                    {drawbuf.DrawLine(leftpoint1.x+i*leftrate, leftpoint1.y-i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y-i+1, shadecolor,dot,interval,0);}
-                    break;
-                case css_border_ridge:
-                    for(int i=0;i<=leftpoint1.y-leftpoint2.y;i++)
-                    {drawbuf.FillRect(leftpoint1.x+i*leftrate, leftpoint1.y-i, rightpoint1.x-i*rightrate+1,
-                                      rightpoint1.y-i+1, shadecolor);}
-                    for(int i=0;i<leftpoint2.y-leftpoint3.y;i++)
-                    {drawbuf.FillRect(leftpoint2.x+i*leftrate, leftpoint2.y-i, rightpoint2.x-i*rightrate+1,
-                                      rightpoint2.y-i+1, lightcolor);}
-                    break;
-                default:break;
-            }
-        }
-        //left
-        if (hasleftBorder) {
-            int dot=1,interval=0;//default style
-            topBorderwidth=tbw;
-            // rightBorderwidth=rbw; // (not used)
-            bottomBorderwidth=bbw;
-            leftBorderwidth=lbw;
-            {
-                lUInt32 r,g,b,o;
-                r=g=b=o=leftBordercolor;
-                r=r>>16&0xff;
-                g=g>>8&0xff;
-                b=b&0xff;
-                o=o&0xFF000000;
-                shadecolor=o|(r*160/255)<<16|(g*160/255)<<8|b*160/255;
-                lightcolor=leftBordercolor;
-                if ( (leftBordercolor & 0xFFFFFF) == 0 ) {
-                    shadecolor = o|0x4c4c4c;
-                    lightcolor = o|0xb2b2b2;
-                }
-            }
-            int up=1,down=1;
-            up=(hastopBorder)?0:1;
-            down=(hasbottomBorder)?0:1;
-            up=(style->border_style_top==css_border_dotted||style->border_style_top==css_border_dashed)?1:up;
-            down=(style->border_style_bottom==css_border_dotted||style->border_style_bottom==css_border_dashed)?1:down;
-            lvPoint toppoint1=lvPoint(x0+doc_x,doc_y+y0),
-                    toppoint2=lvPoint(x0+doc_x+0.5*leftBorderwidth,doc_y+y0),
-                    toppoint3=lvPoint(x0+doc_x+leftBorderwidth,doc_y+y0),
-                    bottompoint1=lvPoint(x0+doc_x,doc_y+y0+fmt.getHeight()-1),
-                    bottompoint2=lvPoint(x0+doc_x+0.5*leftBorderwidth,doc_y+y0+fmt.getHeight()-1),
-                    bottompoint3=lvPoint(x0+doc_x+leftBorderwidth,doc_y+y0+fmt.getHeight()-1);
-            double toprate=1,bottomrate=1;
-            if (up==0) {
-                toppoint3.y=doc_y+y0+topBorderwidth;
-                toppoint2.y=doc_y+y0+0.5*topBorderwidth;
-            } else topBorderwidth=0;
-            toprate=(double)topBorderwidth/(double)leftBorderwidth;
-            if (down==0) {
-                bottompoint3.y=y0+doc_y+fmt.getHeight()-1-bottomBorderwidth;
-                bottompoint2.y=y0+doc_y+fmt.getHeight()-1-0.5*bottomBorderwidth;
-            } else bottomBorderwidth=0;
-            bottomrate=(double)bottomBorderwidth/(double)leftBorderwidth;
-            switch (style->border_style_left){
-                case css_border_dotted:
-                    dot=interval=leftBorderwidth;
-                    for (int i=0;i<toppoint3.x-toppoint1.x;i++){
-                        drawbuf.DrawLine(toppoint1.x+i,toppoint1.y+i*toprate,bottompoint1.x+i+1,
-                                         bottompoint1.y-i*bottomrate+1,leftBordercolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_dashed:
-                    dot=3*leftBorderwidth;
-                    interval=3*leftBorderwidth;
-                    for (int i=0;i<toppoint3.x-toppoint1.x;i++){
-                        drawbuf.DrawLine(toppoint1.x+i,toppoint1.y+i*toprate,bottompoint1.x+i+1,
-                                         bottompoint1.y-i*bottomrate+1,leftBordercolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_solid:
-                    for (int i=0;i<toppoint3.x-toppoint1.x;i++){
-                        drawbuf.DrawLine(toppoint1.x+i,toppoint1.y+i*toprate,bottompoint1.x+i+1,
-                                         bottompoint1.y-i*bottomrate+1,leftBordercolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_double:
-                    for (int i=0;i<=(toppoint2.x-toppoint1.x)/(toppoint2.x-toppoint1.x>2?3:2);i++){
-                        drawbuf.FillRect(toppoint1.x+i,toppoint1.y+i*toprate,bottompoint1.x+i+1,
-                                         bottompoint1.y-i*bottomrate+1,leftBordercolor);
-                    }
-                    for (int i=0;i<=(toppoint3.x-toppoint2.x)/(toppoint3.x-toppoint2.x>2?3:2);i++){
-                        drawbuf.FillRect(toppoint3.x-i,toppoint3.y-i*toprate,bottompoint3.x-i+1,
-                                         bottompoint3.y+i*bottomrate+1,leftBordercolor);
-                    }
-                    break;
-                case css_border_groove:
-                    for (int i=0;i<=toppoint2.x-toppoint1.x;i++){
-                        drawbuf.FillRect(toppoint1.x+i,toppoint1.y+i*toprate,bottompoint1.x+i+1,
-                                         bottompoint1.y-i*bottomrate+1,shadecolor);
-                    }
-                    for (int i=0;i<toppoint3.x-toppoint2.x;i++){
-                        drawbuf.FillRect(toppoint2.x+i,toppoint2.y+i*toprate,bottompoint2.x+i+1,
-                                         bottompoint2.y-i*bottomrate+1,lightcolor);
-                    }
-                    break;
-                case css_border_inset:
-                    for (int i=0;i<toppoint3.x-toppoint1.x;i++){
-                        drawbuf.DrawLine(toppoint1.x+i,toppoint1.y+i*toprate,bottompoint1.x+i+1,
-                                         bottompoint1.y-i*bottomrate+1,shadecolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_outset:
-                    for (int i=0;i<toppoint3.x-toppoint1.x;i++){
-                        drawbuf.DrawLine(toppoint1.x+i,toppoint1.y+i*toprate,bottompoint1.x+i+1,
-                                         bottompoint1.y-i*bottomrate+1,lightcolor,dot,interval,1);
-                    }
-                    break;
-                case css_border_ridge:
-                    for (int i=0;i<=toppoint2.x-toppoint1.x;i++){
-                        drawbuf.FillRect(toppoint1.x+i,toppoint1.y+i*toprate,bottompoint1.x+i+1,
-                                         bottompoint1.y-i*bottomrate+1,lightcolor);
-                    }
-                    for (int i=0;i<toppoint3.x-toppoint2.x;i++){
-                        drawbuf.FillRect(toppoint2.x+i,toppoint2.y+i*toprate,bottompoint2.x+i+1,
-                                         bottompoint2.y-i*bottomrate+1,shadecolor);
-                    }
-                    break;
-                default:break;
-            }
-        }
-    }
-}
-void DrawBackgroundImage(ldomNode *enode,LVDrawBuf & drawbuf,int x0,int y0,int doc_x,int doc_y, int width, int height, bool clip_to_target=true)
-{
-    // (The provided width and height gives the area we have to draw the background image on)
-    css_style_ref_t style=enode->getStyle();
-    if (!style->background_image.empty()) {
-        lString32 filepath = lString32(style->background_image.c_str());
-        LVImageSourceRef img = enode->getParentNode()->getDocument()->getObjectImageSource(filepath);
-        if (img.isNull()) { // filepath may be url-encoded
-            img = enode->getParentNode()->getDocument()->getObjectImageSource(DecodeHTMLUrlString(filepath));
-        }
-        if (!img.isNull()) {
-            // Native image size
-            int img_w =img->GetWidth();
-            int img_h =img->GetHeight();
-
-            // See if background-size specified and we need to adjust image native size
-            // (if both auto, use image native size)
-            css_length_t bg_w = style->background_size[0];
-            css_length_t bg_h = style->background_size[1];
-            if ( bg_w.type != css_val_unspecified || bg_w.value != css_generic_auto ||
-                 bg_h.type != css_val_unspecified || bg_h.value != css_generic_auto ) {
-                int new_w = 0;
-                int new_h = 0;
-                RenderRectAccessor fmt( enode );
-                int container_w = fmt.getWidth();
-                int container_h = fmt.getHeight();
-                bool check_lengths = true;
-                if ( bg_w.type == css_val_unspecified && bg_h.type == css_val_unspecified ) {
-                    if ( bg_w.value == css_generic_contain && bg_h.value == css_generic_contain ) {
-                        // Image should be fully contained in container (no crop)
-                        int scale_w = 1024 * container_w / img_w;
-                        int scale_h = 1024 * container_h / img_h;
-                        if ( scale_w < scale_h ) {
-                            new_w = container_w;
-                            new_h = img_h * scale_w / 1024;
-                        }
-                        else {
-                            new_h = container_h;
-                            new_w = img_w * scale_h / 1024;
-                        }
-                        check_lengths = false;
-                    }
-                    else if ( bg_w.value == css_generic_cover && bg_h.value == css_generic_cover ) {
-                        // Image should fully cover container (crop allowed)
-                        int scale_w = 1024 * container_w / img_w;
-                        int scale_h = 1024 * container_h / img_h;
-                        if ( scale_w > scale_h ) {
-                            new_w = container_w;
-                            new_h = img_h * scale_w / 1024;
-                        }
-                        else {
-                            new_h = container_h;
-                            new_w = img_w * scale_h / 1024;
-                        }
-                        check_lengths = false;
-                    }
-                }
-                if ( check_lengths ) {
-                    // These will compute to 0 if (css_val_unspecified, css_generic_auto) when really not specified
-                    new_w = lengthToPx(enode, style->background_size[0], container_w);
-                    new_h = lengthToPx(enode, style->background_size[1], container_h);
-                    if ( new_w == 0 ) {
-                        if ( new_h == 0 ) { // keep image native size
-                            new_h = img_h;
-                            new_w = img_w;
-                        }
-                        else { // use style height, keep aspect ratio
-                            new_w = img_w * new_h / img_h;
-                        }
-                    }
-                    else if ( new_h == 0 ) { // use style width, keep aspect ratio
-                        new_h = new_w * img_h / img_w;
-                    }
-                }
-                if ( new_w == 0 || new_h == 0 ) {
-                    // width or height computed to 0: nothing to draw
-                    return;
-                }
-                if ( new_w != img_w || new_h != img_h ) {
-                    img = LVCreateStretchFilledTransform(img, new_w, new_h, IMG_TRANSFORM_STRETCH, IMG_TRANSFORM_STRETCH, 0, 0);
-                    img_w = new_w;
-                    img_h = new_h;
-                }
-            }
-
-            // We can use some crengine facilities for background repetition and position,
-            // which has the advantage that img will be decoded once even if tiling it many
-            // times and if the target is many screen-heights long (like <BODY> could be).
-            // Unfortunaly, it does not everything well when not using IMG_TRANSFORM_TILE,
-            // as it would fill the not-drawn part of the target buffer with garbage,
-            // instead of letting it as is.
-            ImageTransform hori_transform = IMG_TRANSFORM_NONE;
-            ImageTransform vert_transform = IMG_TRANSFORM_NONE;
-            int transform_w = img_w;
-            int transform_h = img_h;
-            switch (style->background_repeat) {
-                case css_background_no_repeat:
-                case css_background_repeat_y:
-                    break;
-                case css_background_repeat_x:
-                case css_background_repeat:
-                default:
-                    // No need to tile if image is larger than target
-                    if ( width > img_w ) {
-                        hori_transform = IMG_TRANSFORM_TILE;
-                        transform_w = width;
-                    }
-                    break;
-            }
-            switch (style->background_repeat) {
-                case css_background_no_repeat:
-                case css_background_repeat_x:
-                    break;
-                case css_background_repeat_y:
-                case css_background_repeat:
-                default:
-                    // No need to tile if image is larger than target
-                    if ( height > img_h ) {
-                        vert_transform = IMG_TRANSFORM_TILE;
-                        transform_h = height;
-                    }
-                    break;
-            }
-            // Compute the position where to draw top left of image, as if
-            // it was a single image when no-repeat
-            int draw_x = 0;
-            int draw_y = 0;
-            switch (style->background_position) {
-                case css_background_left_top:
-                case css_background_left_center:
-                case css_background_left_bottom:
-                    break;
-                case css_background_center_top:
-                case css_background_center_center:
-                case css_background_center_bottom:
-                    draw_x = (width - img_w)/2;
-                    break;
-                case css_background_right_top:
-                case css_background_right_center:
-                case css_background_right_bottom:
-                    draw_x = width - img_w;
-                    break;
-                default:
-                    break;
-            }
-            switch (style->background_position) {
-                case css_background_left_top:
-                case css_background_center_top:
-                case css_background_right_top:
-                    break;
-                case css_background_left_center:
-                case css_background_center_center:
-                case css_background_right_center:
-                    draw_y = (height - img_h)/2;
-                    break;
-                case css_background_left_bottom:
-                case css_background_center_bottom:
-                case css_background_right_bottom:
-                    draw_y = height - img_h;
-                    break;
-                default:
-                    break;
-            }
-            // If tiling, we need to adjust the transform x/y (the offset
-            // in img, so, a value between 0 and img_w/h) to the point
-            // inside image that should be at top left of target area
-            int transform_x = 0;
-            int transform_y = 0;
-            if ( hori_transform == IMG_TRANSFORM_TILE && draw_x ) {
-                transform_x = (draw_x % img_w);
-                draw_x = 0;
-            }
-            if ( vert_transform == IMG_TRANSFORM_TILE && draw_y ) {
-                // Strangely, using the following instead of what we did for x/w
-                // gives the expected result (not investigated, might be
-                // a bug in LVStretchImgSource::OnLineDecoded() )
-                transform_y = img_h - (draw_y % img_h);
-                draw_y = 0;
-            }
-            // Ready to have crengine do all the work.
-            /* Looks like we don't need that:
-
-                // (Inspired from LVDocView::drawPageBackground(),
-                // we have to do it the complex way to avoid memory leaks
-                LVRef<LVColorDrawBuf> buf = LVRef<LVColorDrawBuf>( new LVColorDrawBuf(img_w, img_h, 32) );
-                buf->Draw(img, 0, 0, img_w, img_h, false); // (dither=false doesn't matter with a color buffer)
-                LVImageSourceRef src = LVCreateDrawBufImageSource(buf.get(), false);
-                LVImageSourceRef transformed = LVCreateStretchFilledTransform(src, transform_w, transform_h,
-
-              We can just transform the original image, which will work in its original
-              colorspace/depth, ensure alpha/transparency, and will be converted only
-              at the end to the final drawbuf bit depth.
-            */
-            LVImageSourceRef transformed = LVCreateStretchFilledTransform(img, transform_w, transform_h,
-                                               hori_transform, vert_transform, transform_x, transform_y);
-            // We use the DrawBuf clip facility to ensure we don't draw outside this node fmt
-            lvRect orig_clip;
-            if (clip_to_target) {
-                drawbuf.GetClipRect( &orig_clip ); // Backup the original one
-                // Set a new one to the target area
-                lvRect target_clip = lvRect(x0+doc_x, y0+doc_y, x0+doc_x+width, y0+doc_y+height);;
-                // But don't overflow page top and bottom, in case target spans multiple pages
-                if ( target_clip.top < orig_clip.top )
-                    target_clip.top = orig_clip.top;
-                if ( target_clip.bottom > orig_clip.bottom )
-                    target_clip.bottom = orig_clip.bottom;
-                drawbuf.SetClipRect( &target_clip );
-            }
-            // Draw
-            drawbuf.Draw(transformed, x0+doc_x+draw_x, y0+doc_y+draw_y, transform_w, transform_h);
-            if (clip_to_target) {
-                drawbuf.SetClipRect( &orig_clip ); // Restore the original one
-            }
-        }
-    }
-}
-
-void DrawBodyBackground( LVDrawBuf & drawbuf, bool draw_bg_color, bool draw_bg_image, ldomNode * enode, int x0, int y0, int dx, int dy, int doc_x, int doc_y)
-{
-    // https://www.w3.org/TR/CSS2/colors.html#background
-    // <body> background does not obey margin rules, and it is to be drawn
-    // instead on the whole canvas/viewport.
-    // This is rather complex with EPUBs and DocFragment based documents,
-    // as there are multiple BODYs that are usually split on new pages,
-    // but could also meet on a page.
-    // We don't draw on the fmt width, but on the drawbuf width.
-    // Also, when in page mode, we'd rather have a fully fixed background,
-    // (so, not respecting background-repeat and background-position)
-    // to avoid ghosting and refreshes issues on eInk.
-    // We try to do this right when there are multiple <BODY>, with possibly
-    // different background colors/images, in the viewed page. This is a bit
-    // harder to do right when in 2-pages mode, which can have a few issues.
-
-    // We can draw on the whole buffer or clip area, unless some previous
-    // or next body restrict these
-    int bg_top = 0;
-    int bg_bottom = drawbuf.GetHeight();
-    int bg_left = 0;
-    int bg_right = drawbuf.GetWidth();
-
-    // Use the specific body background clip so the background is drawn
-    // on the full canvas even on pages with shorter text.
-    lvRect curclip;
-    drawbuf.GetClipRect( &curclip );
-    draw_extra_info_t * draw_extra_info = (draw_extra_info_t*)drawbuf.GetDrawExtraInfo();
-    if ( draw_extra_info ) {
-        // Set body background clip (we get one if in page mode)
-        drawbuf.SetClipRect( &draw_extra_info->body_background_clip );
-        // If there is a header or we are in 2-pages mode, the clip would ensure
-        // we don't draw over them. But we want to position the drawing
-        // adequately so the background-position can be ensured;
-        // just use the provided clip as the area to paint
-        bg_top = draw_extra_info->body_background_clip.top;
-        bg_bottom = draw_extra_info->body_background_clip.bottom;
-        bg_left = draw_extra_info->body_background_clip.left;
-        bg_right = draw_extra_info->body_background_clip.right;
-    }
-
-    // If the current body we're dealing starts on ends inside this page/screen,
-    // it does not necessarily mean there is a previous or next body that ends
-    // or starts inside this page/screen: we may have inter body margins, or
-    // some initial top margin above the first body.
-    // We need to check there is really none to be able to draw on the whole buffer.
-    bool no_visible_previous_body = doc_y <= 0; // This body started before page top
-    if ( !no_visible_previous_body ) {
-        // Find previous body if any, to see if would have some part in this page
-        // We expect either sibling BODY (FB2) or sibling DocFragement>BODY (EPUB)
-        ldomNode * prevBody = NULL;
-        ldomNode * n;
-        n = enode->getUnboxedPrevSibling(true);
-        if ( n && n->getNodeId() == el_body ) {
-            prevBody = n;
-        }
-        else {
-            n = enode->getUnboxedParent();
-            if ( n && n->getNodeId() == el_DocFragment ) {
-                n = n->getUnboxedPrevSibling(true);
-                if ( n && n->getNodeId() == el_DocFragment ) {
-                    n = n->getUnboxedLastChild(true);
-                    if ( n && n->getNodeId() == el_body ) {
-                        prevBody = n;
-                    }
-                }
-            }
-        }
-        if ( !prevBody ) {
-            no_visible_previous_body = true;
-        }
-        else {
-            // Make out the doc_y this prev body would have
-            lvRect prevrect;
-            prevBody->getAbsRect(prevrect);
-            lvRect thisrect;
-            enode->getAbsRect(thisrect);
-            int prev_bottom_doc_y = doc_y - thisrect.top + prevrect.bottom;
-            if ( prev_bottom_doc_y <= 0 ) { // previous body ends before this page
-                no_visible_previous_body = true;
-            }
-            else {
-                // There may be unused space between this prev body bottom and
-                // this body top, caused by collapsed body top/bottom margins.
-                // Make the boundary between backgrounds at the middle of this (round up)
-                bg_top = y0 + doc_y - (thisrect.top - prevrect.bottom)/2;
-            }
-        }
-    }
-    // Same checks as above, but for a next body below this one
-    RenderRectAccessor fmt( enode );
-    bool no_visible_next_body = doc_y + fmt.getHeight() >= dy; // this body ends after page bottom
-    if ( !no_visible_next_body ) {
-        // Find next body
-        ldomNode * nextBody = NULL;
-        ldomNode * n;
-        n = enode->getUnboxedNextSibling(true);
-        if ( n && n->getNodeId() == el_body ) {
-            nextBody = n;
-        }
-        else {
-            n = enode->getUnboxedParent();
-            if ( n && n->getNodeId() == el_DocFragment ) {
-                n = n->getUnboxedNextSibling(true);
-                if ( n && n->getNodeId() == el_DocFragment ) {
-                    n = n->getUnboxedLastChild(true); // body can be preceded by <styleSheet>
-                    if ( n && n->getNodeId() == el_body ) {
-                        nextBody = n;
-                    }
-                }
-            }
-        }
-        if ( !nextBody ) {
-            no_visible_next_body = true;
-        }
-        else {
-            lvRect nextrect;
-            nextBody->getAbsRect(nextrect);
-            lvRect thisrect;
-            enode->getAbsRect(thisrect);
-            int next_top_doc_y = doc_y - thisrect.top + nextrect.top;
-            if ( next_top_doc_y >= dy ) { // next body starts after this page
-                no_visible_next_body = true;
-            }
-            else {
-                // There may be unused space between this next body top and
-                // this body bottom, caused by collapsed body top/bottom margins
-                // Make the boundary between backgrounds at the middle of this (round down)
-                bg_bottom = y0 + doc_y + fmt.getHeight() + (nextrect.top - thisrect.bottom + 1)/2;
-            }
-        }
-    }
-
-    if ( draw_bg_color ) {
-        css_style_ref_t style = enode->getStyle();
-        // If not css_val_color, it must be (css_val_unspecified, css_generic_currentcolor)
-        lUInt32 bg_color = style->background_color.type == css_val_color ? style->background_color.value : style->color.value;
-        drawbuf.FillRect(bg_left, bg_top, bg_right, bg_bottom, bg_color);
-    }
-    if ( draw_bg_image ) {
-        // We will provide clip_to_target=false to DrawBackgroundImage() for it to not
-        // limit the clip to the body boundaries, which could give unexpected results
-        // and is tricky to visualize how it would behave in all cases... It's easier
-        // to just adjust the clip to limit the painted area.
-        lvRect clip;
-        drawbuf.GetClipRect( &clip );
-        // We got either the orig fullscreen clip in scroll mode, or body_background_clip
-        // in page mode, which have proper clip left and right.
-        if ( clip.top < bg_top )
-            clip.top = bg_top;
-        if ( clip.bottom > bg_bottom )
-            clip.bottom = bg_bottom;
-        drawbuf.SetClipRect(&clip);
-        // We provide x=0 w=screen width so that even if the clip crops out half of
-        // this width, we get the background image positionned (background-position)
-        // and repeated (backgroud-repeat) the same way whether we're drawing the
-        // left of the right page: that way, drawings will coincide and look like a
-        // single full page drawing, instead of having a cut in the middle.
-        // We provide y=bg_top, so that when the body starts in the middle of the
-        // page, the image have its top where it starts, as this might matter for
-        // some images.
-        DrawBackgroundImage(enode, drawbuf, 0, bg_top, 0, 0, drawbuf.GetWidth(), drawbuf.GetHeight()-bg_top, false);
-    }
-
-    drawbuf.SetClipRect(&curclip); // restore clip
-}
 
 //=======================================================================
 // Draw document
@@ -10209,6 +9875,7 @@ void DrawDocument( LVDrawBuf & drawbuf, ldomNode * enode, int x0, int y0, int dx
         bool restoreBackgroundColor = false;
         // If not css_val_color, it must be (css_val_unspecified, css_generic_currentcolor)
         lUInt32 bg_color = style->background_color.type == css_val_color ? style->background_color.value : style->color.value;
+        bg_color = drawbuf.getInvertColors() ? invertNonGrayscaleColor(bg_color) : bg_color;
         lUInt32 oldColor = 0;
 
         // Don't draw background color for TR and THEAD/TFOOT/TBODY as it could
@@ -10243,8 +9910,9 @@ void DrawDocument( LVDrawBuf & drawbuf, ldomNode * enode, int x0, int y0, int dx
                 }
                 else {
                     // Regular element: draw bgcolor or image inside its border box
-                    if ( draw_bg_color )
-                        drawbuf.FillRect( x0 + doc_x, y0 + doc_y, x0 + doc_x+fmt.getWidth(), y0+doc_y+fmt.getHeight(), bg_color );
+                    if ( draw_bg_color ) {
+                        FillBackgroundRect(drawbuf, enode, style, fmt, x0 + doc_x, y0 + doc_y, bg_color);
+                    }
                     if ( draw_bg_image )
                         DrawBackgroundImage(enode, drawbuf, x0, y0, doc_x, doc_y, fmt.getWidth(), fmt.getHeight());
                         // (Commented identical calls below as they seem redundant with what was just done here)
@@ -10264,7 +9932,7 @@ void DrawDocument( LVDrawBuf & drawbuf, ldomNode * enode, int x0, int y0, int dx
         int m = enode->getRendMethod();
         // We should not get erm_inline, except for inlineBox elements, that
         // we must draw as erm_block
-        if ( m == erm_inline && enode->isBoxingInlineBox() ) {
+        if ( m == erm_inline && enode->isEffectiveBoxingInlineBox() ) {
             m = erm_block;
         }
         switch( m )
@@ -10698,9 +10366,8 @@ inline bool inheritLength( css_length_t & val, css_length_t & parent_val, int pa
     return true;
 }
 
-void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef parent_font )
+void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef parent_font, int docFragmentIdx )
 {
-    CR_UNUSED(parent_font);
     //lvdomElementFormatRec * fmt = node->getRenderData();
     css_style_ref_t style( new css_style_rec_t );
     css_style_rec_t * pstyle = style.get();
@@ -10732,7 +10399,7 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
             // that check it (ie. recursed resetRendMethodToInline())
             enode->setStyle( style );
             // Doing initNodeFont(), even if the font won't ever be used, avoids "style hash mismatch".
-            enode->initNodeFont();
+            enode->initNodeFont(docFragmentIdx);
             return;
         }
         ldomNode * sourceNode = enode->getCloneNodeSource();
@@ -10991,9 +10658,16 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
             //   below, which may change it to css_d_block for rendering purpose)
             if ( pstyle->display != css_d_none ) {
                 pstyle->display = css_d_inline;
+                if ( hasAppliedInitialLetter(pstyle) ) {
+                    // But with CSS initial-letter, our support for that
+                    // is done with inline-block: force disable any float.
+                    pstyle->display = css_d_inline_block;
+                    pstyle->float_ = css_f_none;
+                }
             }
-            // - text-indent, if the FirstLetter happens to be a float: there
-            //   shouldn't be any indent in the float (checked on Firefox)
+            // - text-indent: it should apply to the paragraph, not to the
+            //   generated first-letter pseudo-element itself. This is valid
+            //   whether float (checked on Firefox) or not.
             pstyle->text_indent.type = css_val_screen_px;
             pstyle->text_indent.value = 0;
             // Most of the ones we support but that are not allowed are
@@ -11204,6 +10878,8 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
     /// Keywords properties
     // These have "inherit" as their initial value (others, less straightforward, are handled below)
     UPDATE_STYLE_FIELD( font_style, css_fs_inherit );
+    UPDATE_STYLE_FIELD( font_optical_sizing, css_fos_inherit );
+    UPDATE_STYLE_FIELD( font_width, css_fwd_inherit );
     UPDATE_STYLE_FIELD( white_space, css_ws_inherit );
     UPDATE_STYLE_FIELD( text_align, css_ta_inherit );
     UPDATE_STYLE_FIELD( text_align_last, css_ta_inherit );
@@ -11243,10 +10919,19 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
         */
     }
 
-    // text-decoration should not be inherited per CSS specs, but our quite
-    // limited support for it requires us to have its initial value be
-    // inherit, and to get it inherited by children.
-    UPDATE_STYLE_FIELD( text_decoration, css_td_inherit );
+    // text-decoration should not be inherited per CSS specs, but the resulting
+    // decorations apply across descendants. So, when a node specifies its own
+    // decorations, merge them with the parent's instead of replacing them.
+    if ( pstyle->text_decoration == css_td_inherit ) {
+        pstyle->text_decoration = parent_style->text_decoration;
+    }
+    else {
+        pstyle->text_decoration = (parent_style->text_decoration & ~css_td_none)
+                                | (pstyle->text_decoration & ~css_td_none);
+        if ( !pstyle->text_decoration ) {
+            pstyle->text_decoration = css_td_none;
+        }
+    }
 
     // Note: we don't inherit "direction" (which should be inherited per specs);
     // We'll handle inheritance of direction in renderBlockEnhanced, because
@@ -11258,7 +10943,6 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
     UPDATE_STYLE_FIELD( page_break_after, css_pb_inherit );
     UPDATE_STYLE_FIELD( page_break_inside, css_pb_inherit );
     UPDATE_STYLE_FIELD( background_repeat, css_background_r_inherit );
-    UPDATE_STYLE_FIELD( background_position, css_background_p_inherit );
     UPDATE_STYLE_FIELD( float_, css_f_inherit );
     UPDATE_STYLE_FIELD( clear, css_c_inherit );
     UPDATE_STYLE_FIELD( box_sizing, css_bs_inherit );
@@ -11329,36 +11013,28 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
         pstyle->font_weight = parent_style->font_weight;
         break;
     case css_fw_normal:
-        pstyle->font_weight = css_fw_400;
+        pstyle->font_weight = 400;
         break;
     case css_fw_bold:
-        pstyle->font_weight = css_fw_700;
+        pstyle->font_weight = 700;
         break;
     case css_fw_bolder:
-        if (parent_style->font_weight < css_fw_400)
-            pstyle->font_weight = css_fw_400;
-        else if (parent_style->font_weight < css_fw_600)
-            pstyle->font_weight = css_fw_700;
+        if (parent_style->font_weight < 400)
+            pstyle->font_weight = 400;
+        else if (parent_style->font_weight < 600)
+            pstyle->font_weight = 700;
         else
-            pstyle->font_weight = css_fw_900;
+            pstyle->font_weight = 900;
         break;
     case css_fw_lighter:
-        if (parent_style->font_weight < css_fw_400)
-            pstyle->font_weight = css_fw_100;
-        else if (parent_style->font_weight < css_fw_600)
-            pstyle->font_weight = css_fw_300;
+        if (parent_style->font_weight < 400)
+            pstyle->font_weight = 100;
+        else if (parent_style->font_weight < 600)
+            pstyle->font_weight = 300;
         else
-            pstyle->font_weight = css_fw_700;
+            pstyle->font_weight = 700;
         break;
-    case css_fw_100:
-    case css_fw_200:
-    case css_fw_300:
-    case css_fw_400:
-    case css_fw_500:
-    case css_fw_600:
-    case css_fw_700:
-    case css_fw_800:
-    case css_fw_900:
+    default: // already a resolved numeric weight [1, 1000]
         break;
     }
 
@@ -11389,7 +11065,31 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
         pstyle->font_size.type = parent_style->font_size.type;
         pstyle->font_size.value = parent_style->font_size.value * pstyle->font_size.value / 100 / 256;
         break;
+    case css_val_lh:
+        // In font-size, lh resolves against the parent's computed line-height.
+        pstyle->font_size.value = getLineHeightPx(enode, parent_style.get(), parent_font) * pstyle->font_size.value / 256;
+        pstyle->font_size.type = css_val_screen_px;
+        break;
+    case css_val_rlh:
+        {
+            // Publisher-facing root line-height, from the actual document root element.
+            ldomNode * root = getRootUnitNode(enode);
+            int root_line_h = root && !root->getStyle().isNull() && !root->getFont().isNull()
+                    ? getLineHeightPx(root, root->getStyle().get(), root->getFont())
+                    : getUserRootLineHeightPx(doc);
+            pstyle->font_size.value = root_line_h * pstyle->font_size.value / 256;
+            pstyle->font_size.type = css_val_screen_px;
+        }
+        break;
+    case css_val_urlh:
+        // Private engine/user root line-height, from the document default font.
+        pstyle->font_size.value = getUserRootLineHeightPx(doc) * pstyle->font_size.value / 256;
+        pstyle->font_size.type = css_val_screen_px;
+        break;
     case css_val_rem:
+    case css_val_urem:
+    case css_val_rex:
+    case css_val_rch:
     case css_val_vw:
     case css_val_vh:
     case css_val_vmin:
@@ -11401,6 +11101,7 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
     case css_val_mm:
     case css_val_pt:
     case css_val_pc:
+    case css_val_q:
         // absolute size, nothing to do
         break;
     case css_val_unspecified:
@@ -11448,6 +11149,25 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
                 pstyle->line_height = parent_style->line_height; // inherit as-is
                 break;
         }
+    }
+    else if (pstyle->line_height.type == css_val_lh) {
+        // In line-height, lh resolves against the parent's computed line-height.
+        pstyle->line_height.value = getLineHeightPx(enode, parent_style.get(), parent_font) * pstyle->line_height.value / 256;
+        pstyle->line_height.type = css_val_screen_px;
+    }
+    else if (pstyle->line_height.type == css_val_rlh) {
+        ldomNode * root = getRootUnitNode(enode);
+        int root_line_h = root && !root->getStyle().isNull() && !root->getFont().isNull()
+                ? getLineHeightPx(root, root->getStyle().get(), root->getFont())
+                : getUserRootLineHeightPx(doc);
+        // Publisher-facing root line-height, from the actual document root element.
+        pstyle->line_height.value = root_line_h * pstyle->line_height.value / 256;
+        pstyle->line_height.type = css_val_screen_px;
+    }
+    else if (pstyle->line_height.type == css_val_urlh) {
+        // Private engine/user root line-height, from the document default font.
+        pstyle->line_height.value = getUserRootLineHeightPx(doc) * pstyle->line_height.value / 256;
+        pstyle->line_height.type = css_val_screen_px;
     }
 
     // vertical_align: computed value: "for percentage and length values, the absolute length, otherwise the keyword as specified"
@@ -11507,6 +11227,9 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
     // background_size[2] [WH]: computed value: "as specified, but with relative lengths converted into absolute lengths"
     inheritLength( pstyle->background_size[0], parent_style->background_size[0], parent_font_size );
     inheritLength( pstyle->background_size[1], parent_style->background_size[1], parent_font_size );
+    // background_position[2] [XY]: computed value: "as specified, but with relative lengths converted into absolute lengths"
+    inheritLength( pstyle->background_position[0], parent_style->background_position[0], parent_font_size );
+    inheritLength( pstyle->background_position[1], parent_style->background_position[1], parent_font_size );
 
     // border_width[4] [TRBL]: computed value: "the absolute length or 0 if border-style is none or hidden"
     if ( pstyle->border_width[0].type == css_val_inherited ) {
@@ -11532,6 +11255,14 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
             pstyle->border_width[3] = css_length_t(css_val_screen_px, 0);
         else
             inheritLength( pstyle->border_width[3], parent_style->border_width[3], parent_font_size );
+    }
+
+    // border-radius: not inherited by default, but if the CSS value was explicitly
+    // "inherit", grab the parent's computed value, like border-width
+    // and border-color do just above/below.
+    for ( int i=0; i < 4; i++ ) {
+        inheritLength( pstyle->border_radius_h[i], parent_style->border_radius_h[i], parent_font_size );
+        inheritLength( pstyle->border_radius_v[i], parent_style->border_radius_v[i], parent_font_size );
     }
 
     // About color properties:
@@ -11682,7 +11413,7 @@ void setNodeStyle( ldomNode * enode, css_style_ref_t parent_style, LVFontRef par
     }
 
     // set font
-    enode->initNodeFont();
+    enode->initNodeFont(docFragmentIdx);
 
     // Now that this node is fully styled, ensure these pseudo elements
     // are there as children, creating them if needed and possible.
@@ -11856,6 +11587,13 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
                 _minw += pad_left + pad_right; // these pads should be 0 on an inlineBox
                 _maxw += pad_left + pad_right;
                 curMaxWidth += _maxw;
+                if ( !nowrap && node->isEffectiveBoxingInlineBox() ) {
+                    // Avoid a wrap after, if this inlineBox wraps a pseudoElem[FirstLetter]
+                    ldomNode * child = node->getEffectiveNode()->getChildNode(0);
+                    if ( child && child->getEffectiveNodeId() == el_pseudoElem && child->hasEffectiveAttribute(attr_FirstLetter) ) {
+                        nowrap = true;
+                    }
+                }
                 if (nowrap) {
                     curWordWidth += _minw;
                 }
@@ -12502,6 +12240,7 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
         int start = 0;
         int len = 0;
         ldomNode * parent;
+        bool is_first_letter_pseudo = false;
         if ( node->isEffectiveText() ) {
             text = node->getEffectiveText();
             len = text.length();
@@ -12538,6 +12277,7 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
             text = textNode->getText();
             len = firstLetterEnd; // Only measure the first N characters
             parent = node; // this pseudoElem node carries the font and style of the text
+            is_first_letter_pseudo = true;
             if ( isStartNode ) {
                 lang_cfg = TextLangMan::getTextLangCfg( node ); // Fetch it from node or its parents
             }
@@ -12551,6 +12291,16 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
         LVFontRef font = parent->getFont();
         int em = font->getSize();
         css_style_ref_t parent_style = parent->getStyle();
+        if ( is_first_letter_pseudo ) {
+            // initial-letter keeps the CSS 'computed font' for em-based properties such as
+            // letter-spacing, but the text rendered width must be measured with the same
+            // initial-letter layout bundle used by rendering.
+            InitialLetterTextLayout initial_letter_layout;
+            if ( getInitialLetterTextLayout(parent, font->getHeight(), initial_letter_layout)
+                    && !initial_letter_layout.font.isNull() ) {
+                font = initial_letter_layout.font;
+            }
+        }
         int letter_spacing = lengthToPx(parent, parent_style->letter_spacing, em);
         // text-transform
         switch (parent_style->text_transform) {
@@ -12615,9 +12365,10 @@ void getRenderedWidths(ldomNode * node, int &maxWidth, int &minWidth, int direct
         lb_process_next_char(&lbCtx, (utf32_t)(*txt));
         #endif
         while (true) {
+            int chunk_len = len > MAX_TEXT_CHUNK_SIZE ? MAX_TEXT_CHUNK_SIZE : len;
             int chars_measured = font->measureText(
                     txt + start,
-                    len,
+                    chunk_len,
                     widths, flags,
                     0x7FFF, // very wide width
                     '?',    // replacement char
