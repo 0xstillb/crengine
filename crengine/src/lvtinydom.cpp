@@ -5923,8 +5923,9 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
         _rendered = false;
     }
     if ( !_rendered ) {
-        // Initial partial rendering, if requested (once) and possible
-        bool skeleton = initial_partial_rendering_wanted && !_partial_rerendering_enabled && initSkeletonRendering();
+        // If the cached layout was rejected, finish the replacement layout in this render.
+        bool skeleton = initial_partial_rendering_wanted && !was_just_rendered_from_cache
+                        && !_partial_rerendering_enabled && initSkeletonRendering();
         if ( callback ) {
             callback->OnFormatStart();
         }
