@@ -29,7 +29,7 @@ CC0-1.0).
 
 ## th_fiction_words.txt (Thai)
 
-KOReader Thai loads this supplement alongside the two KOReader Plus lists.
+KOReader Thai loads this supplement alongside the main and weak-word lists.
 It covers recurring terms from wuxia, cultivation fantasy, Chinese historical
 fiction and Japanese light novels. Add an established term or spelling
 variant on its own line and check for duplicates in the main list first.
