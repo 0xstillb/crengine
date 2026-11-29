@@ -2779,6 +2779,7 @@ private:
     lUInt32 _skeleton_calib_fragment; // DataIndex of a DocFragment also rendered, to calibrate estimations (0 if none)
     int  _skeleton_ratio_percent; // calibration: its real height / its estimated height
     LVArray<lUInt32> _skeleton_fragments_text; // per DocFragment index: nb of chars, nb of final blocks
+    LVHashTable<lUInt32, lUInt32> _imported_epub_text_lengths; // keyed by DocFragment data index
 #endif
 
     lString32 _docStylesheetFileName;
@@ -3004,6 +3005,10 @@ public:
     }
     bool partialRender( ldomNode * node );
 
+    void clearImportedEpubTextLengths() { _imported_epub_text_lengths.clear(); }
+    void recordImportedEpubTextLength(lUInt32 fragment, lUInt32 length) {
+        _imported_epub_text_lengths.set(fragment, length + 1); // zero means no measurement
+    }
     // Support for initial partial rendering (see above): to be called after loading, before rendering.
     // xpointer: a position in the DocFragment to render (the start of the book if empty).
     // min_text_size: only done if the document has at least that many chars of text.
@@ -3272,10 +3277,12 @@ private:
     bool insideHtmlTag;
 
     bool m_nonlinear = false;
+    lUInt32 m_body_text_length = 0;
 
 public:
 
     ldomNode * getBaseElement() { return lastBaseElement; }
+    lUInt32 getBodyTextLength() const { return m_body_text_length; }
 
     lString32 convertId( lString32 id );
     lString32 convertHref( lString32 href );
@@ -3302,6 +3309,7 @@ public:
     {
         insideTag = false;
         baseTagMet = false;
+        m_body_text_length = 0;
         headStyleText.clear();
         headStyleState = 0;
         insideHtmlTag = false;
@@ -3337,8 +3345,10 @@ public:
             headStyleText << lString32(text, len);
             return;
         }
-        if ( insideTag )
+        if ( insideTag ) {
+            m_body_text_length += len;
             parent->OnText( text, len, flags );
+        }
     }
     /// add named BLOB data to document
     virtual bool OnBlob(lString32 name, const lUInt8 * data, int size) { return parent->OnBlob(name, data, size); }

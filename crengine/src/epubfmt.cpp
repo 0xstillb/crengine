@@ -1591,6 +1591,9 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
     //m_doc->setCodeBase( codeBase );
 
     // Build a single DOM from all the spine items (each contained in a <DocFragment> internal element)
+#if BUILD_LITE!=1
+    m_doc->clearImportedEpubTextLengths();
+#endif
     ldomDocumentFragmentWriter appender(&writer, cs32("body"), cs32("DocFragment"), lString32::empty_str );
     writer.OnStart(NULL);
     writer.OnTagOpenNoAttr(U"", U"body");
@@ -1639,6 +1642,10 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
                         // a <DocFragment> has been added into the DOM.
                         handled = true;
                         fragmentCount++;
+#if BUILD_LITE!=1
+                        if (ldomNode * fragment = appender.getBaseElement())
+                            m_doc->recordImportedEpubTextLength(fragment->getDataIndex(), appender.getBodyTextLength());
+#endif
                     }
                     if ( !handled && relaxed_spine ) {
                         // SVG are allowed in the <spine>

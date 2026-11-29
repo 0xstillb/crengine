@@ -9027,7 +9027,12 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     int line_h;
                     int est_h = enode->getDocument()->getSkeletonEstimatedHeight(enode,
                                         width - padding_left - padding_right, line_h);
-                    flow->addContentSpace(est_h, line_h, false, false, false);
+                    // Approximate pages do not need a line record for every text
+                    // line. Leave multiple split points per page, and put back
+                    // exact lines when the reader visits the fragment.
+                    int lines_per_step = flow->getPageHeight() / 8 / line_h;
+                    int step = lines_per_step > 1 ? lines_per_step * line_h : line_h;
+                    flow->addContentSpace(est_h, step, false, false, false);
                     cnt = 0; // skip children
                 }
                 for (int i=0; i<cnt; i++) {

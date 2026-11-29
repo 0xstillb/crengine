@@ -3983,6 +3983,7 @@ ldomDocument::ldomDocument()
 , _skeleton_target_fragment(0)
 , _skeleton_calib_fragment(0)
 , _skeleton_ratio_percent(0)
+, _imported_epub_text_lengths(64)
 #endif
 , lists(100)
 , _parsingDocFragmentIdx(-1)
@@ -4042,6 +4043,7 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _skeleton_target_fragment(0)
 , _skeleton_calib_fragment(0)
 , _skeleton_ratio_percent(0)
+, _imported_epub_text_lengths(64)
 #endif
 , _container(doc._container)
 , lists(100)
@@ -5597,10 +5599,12 @@ bool ldomDocument::partialRender( ldomNode * node ) {
 
 // Support for initial partial rendering
 
-// Count the chars of text (UTF-8 lead bytes) and the final blocks inside node
-static void countSkeletonText( ldomNode * node, lUInt32 & nb_chars, lUInt32 & nb_final )
+// Use the EPUB import's count when available. Other formats still count their text here.
+static void countSkeletonText( ldomNode * node, lUInt32 & nb_chars, lUInt32 & nb_final, bool count_text )
 {
     if ( node->isText() ) {
+        if ( !count_text )
+            return;
         lString8 txt = node->getText8();
         const lUInt8 * p = (const lUInt8 *)txt.c_str();
         int len = txt.length();
@@ -5617,7 +5621,7 @@ static void countSkeletonText( ldomNode * node, lUInt32 & nb_chars, lUInt32 & nb
         nb_final++;
     int cnt = node->getChildCount();
     for ( int i=0; i<cnt; i++ )
-        countSkeletonText( node->getChildNode(i), nb_chars, nb_final );
+        countSkeletonText( node->getChildNode(i), nb_chars, nb_final, count_text );
 }
 
 // Check if an initial partial rendering can and should be done, and prepare it
@@ -5640,8 +5644,12 @@ bool ldomDocument::initSkeletonRendering()
         lUInt32 nb_chars = 0;
         lUInt32 nb_final = 0;
         ldomNode * node = body->getChildNode(i);
-        if ( node->isElement() )
-            countSkeletonText( node, nb_chars, nb_final );
+        if ( node->isElement() ) {
+            lUInt32 imported_length = _imported_epub_text_lengths.get(node->getDataIndex());
+            if ( imported_length )
+                nb_chars = imported_length - 1;
+            countSkeletonText( node, nb_chars, nb_final, imported_length == 0 );
+        }
         _skeleton_fragments_text.add(nb_chars);
         _skeleton_fragments_text.add(nb_final);
         total += nb_chars;
@@ -5672,15 +5680,12 @@ bool ldomDocument::initSkeletonRendering()
         target = body->getChildNode(0);
     if ( target && target->isElement() && target->getNodeId() == el_DocFragment )
         _skeleton_target_fragment = target->getDataIndex();
-    // Also render the first DocFragment with a usual amount of text (not a cover, a title page
-    // or a ToC), to calibrate the estimated heights of the DocFragments after it
-    for ( int i=0; i<nb_fragments; i++ ) {
-        lUInt32 nb_chars = _skeleton_fragments_text[i*2];
-        ldomNode * node = body->getChildNode(i);
-        if ( nb_chars >= 2000 && nb_chars <= 50000 && node->isElement() && node->getNodeId() == el_DocFragment ) {
-            _skeleton_calib_fragment = node->getDataIndex();
-            break;
-        }
+    // Calibrate only if the fragment we already need is representative.
+    // Laying out another chapter here would delay the page the user is waiting for.
+    if ( _skeleton_target_fragment ) {
+        lUInt32 nb_chars = _skeleton_fragments_text[target->getNodeIndex()*2];
+        if ( nb_chars >= 2000 && nb_chars <= 50000 )
+            _skeleton_calib_fragment = _skeleton_target_fragment;
     }
     CRLog::info("Initial partial rendering: %d DocFragments, %d chars, rendering DocFragment %d", nb_fragments, total, target ? target->getNodeIndex() : -1);
     return true;
@@ -5940,7 +5945,16 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
         if ( showCover )
             pages->add( new LVRendPageInfo( _page_height ) );
         LVRendPageContext context( pages, _page_height, _def_font->getSize() );
-        int numFinalBlocks = calcFinalBlocks();
+        // The initial render formats only the target fragment. Counting the whole
+        // book here adds another walk and makes the opening percentage misleading.
+        int numFinalBlocks = 1;
+        if ( !skeleton ) {
+            numFinalBlocks = calcFinalBlocks();
+        } else if ( ldomNode * target = getTinyNode(_skeleton_target_fragment) ) {
+            int idx = target->getNodeIndex() * 2 + 1;
+            if ( idx >= 0 && idx < _skeleton_fragments_text.length() )
+                numFinalBlocks = (int)_skeleton_fragments_text[idx];
+        }
         CRLog::info("Final block count: %d", numFinalBlocks);
         context.setCallback(callback, numFinalBlocks);
         //updateStyles();
