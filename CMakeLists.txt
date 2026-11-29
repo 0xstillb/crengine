@@ -271,6 +271,7 @@ endif()
 # libcrengine {{{
 
 add_library(crengine)
+list(APPEND CRE_SRCS crengine/src/thaiwordbreak.cpp)
 if(USE_LIBTHAI)
     list(APPEND CRE_SRCS crengine/src/thaibreak.cpp)
     target_compile_definitions(crengine PRIVATE USE_LIBTHAI=1)

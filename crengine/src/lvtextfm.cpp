@@ -26,6 +26,7 @@
 #include "../include/lvtinydom.h"
 #include "../include/lvrend.h"
 #include "../include/textlang.h"
+#include "../include/thaiwordbreak.h"
 #include "../include/renderutil.h"
 #endif
 
@@ -1761,7 +1762,7 @@ public:
                 // Gated by a fast Unicode-range check so non-Thai pages pay only a single
                 // comparison per char (no libthai call, no allocation).
                 dict_word_break_func_t dict_brk = src->lang_cfg->getDictWordBreakFunc();
-                if ( dict_brk && len > 1 ) {
+                if ( dict_brk && len > 1 && !ThaiWordBreak::isEnabled() ) {
                     int span_start = pos - len;
                     bool has_thai_range = false;
                     for ( int j = span_start; j < pos; j++ ) {
@@ -1778,6 +1779,16 @@ public:
             }
             prev_src = src;
         }
+        #if (USE_LIBUNIBREAK==1)
+        // Segment across inline markup so a change of text node does not split a Thai word.
+        if ( ThaiWordBreak::isEnabled() && ThaiWordBreak::hasThai(m_text, m_length) ) {
+            ThaiWordBreak::findBreaks(m_text, m_length, [](int pos, void * ctx) {
+                static_cast<lUInt16 *>(ctx)[pos] |= LCHAR_ALLOW_WRAP_AFTER;
+            }, m_flags, [](int pos, void * ctx) {
+                static_cast<lUInt16 *>(ctx)[pos] |= LCHAR_ALLOW_FALLBACK_WRAP_AFTER;
+            });
+        }
+        #endif
         // Also flag as collapsed all spaces at the end of text
         pos = pos-1; // get back last pos++
         if (last_non_space_pos >= 0 && last_non_space_pos+1 <= pos) {
@@ -4035,7 +4046,7 @@ public:
                               || (m_flags[wstart] & LCHAR_IS_CJK) // a CJK char makes its own word
                               || (m_flags[i] & LCHAR_IS_CJK) // a CJK char ends previous word
                               || ( thai_justify && !(m_flags[i] & LCHAR_IS_CLUSTER_TAIL)
-                                    && (m_flags[i-1] & LCHAR_ALLOW_WRAP_AFTER)
+                                    && (m_flags[i-1] & (LCHAR_ALLOW_WRAP_AFTER | LCHAR_ALLOW_FALLBACK_WRAP_AFTER))
                                     && isThaiJustifyChar(m_text[i-1]) && isThaiJustifyChar(m_text[i]) )
                              ) ) {
                 // New HTML source node, space met just before, last word, or CJK char:
@@ -5201,6 +5212,9 @@ public:
             }
             int w0 = pos>0 ? m_widths[pos-1] : 0; // measured cumulative width at start of this line
             int lastNormalWrap = -1;
+            #if (USE_LIBUNIBREAK==1)
+            int lastFallbackWrap = -1;
+            #endif
             int lastDeprecatedWrap = -1; // Different usage whether USE_LIBUNIBREAK or not (see below)
             int lastHyphWrap = -1;
             int lastMandatoryWrap = -1;
@@ -5434,6 +5448,9 @@ public:
                 }
                 #if (USE_LIBUNIBREAK==1)
                 // Note: with libunibreak, we can't assume anymore that LCHAR_ALLOW_WRAP_AFTER is synonym to IS_SPACE.
+                if ((flags & LCHAR_ALLOW_FALLBACK_WRAP_AFTER) && !(flags & LCHAR_DEPRECATED_WRAP_AFTER)) {
+                    lastFallbackWrap = i;
+                }
                 if (flags & LCHAR_ALLOW_WRAP_AFTER) {
                     if (flags & LCHAR_DEPRECATED_WRAP_AFTER) {
                         // Allowed by libunibreak, but prevented by "white-space: nowrap" on
@@ -5562,6 +5579,15 @@ public:
             int normalWrapWidth = lastNormalWrap > 0 ? x + m_widths[lastNormalWrap]-w0 : 0;
             int unusedSpace = maxWidth - normalWrapWidth;
             int unusedPercent = maxWidth > 0 ? unusedSpace * 100 / maxWidth : 0;
+            #if (USE_LIBUNIBREAK==1)
+                if (lastMandatoryWrap < 0 && lastFallbackWrap > lastNormalWrap && lastFallbackWrap < m_length - 1
+                        && unusedPercent > m_pbuffer->unused_space_threshold_percent) {
+                    lastNormalWrap = lastFallbackWrap;
+                    normalWrapWidth = x + m_widths[lastNormalWrap] - w0;
+                    unusedSpace = maxWidth - normalWrapWidth;
+                    unusedPercent = maxWidth > 0 ? unusedSpace * 100 / maxWidth : 0;
+                }
+            #endif
             #if (USE_LIBUNIBREAK!=1)
                 // (Different usage of deprecatedWrap than above)
                 int deprecatedWrapWidth = lastDeprecatedWrap > 0 ? x + m_widths[lastDeprecatedWrap]-w0 : 0;
