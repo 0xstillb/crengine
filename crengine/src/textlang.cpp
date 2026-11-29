@@ -14,13 +14,6 @@
 #include <utf8proc.h>
 #endif
 
-// Thai fork: dictionary-based word-break post-pass lives in thaibreak.cpp.
-// Declared extern "C" so we can grab a function pointer of the expected
-// dict_word_break_func_t signature (void(*)(const lChar32*, int, lUInt16*)).
-#if defined(USE_LIBTHAI)
-extern "C" void thai_dict_break(const lChar32 * text, int len, lUInt16 * flags);
-#endif
-
 // Uncomment to see which lang_tags are seen and lang_cfg created
 // #define DEBUG_LANG_USAGE
 
@@ -110,7 +103,7 @@ static struct {
     { "es",    "Spanish",       "Spanish.pattern",       2, 2 },
     { "sv",    "Swedish",       "Swedish.pattern",       2, 2 },
     { "tr",    "Turkish",       "Turkish.pattern",       2, 2 },
-    { "th",    NULL,            NULL,                    0, 0 }, // Thai fork: no hyph dict; libthai handles breaks
+    { "th",    NULL,            NULL,                    0, 0 }, // Thai line breaks use ThaiWordBreak
     { "uk",    "Ukrain",        "Ukrainian.pattern",     2, 2 }, // truncated prefix (see above)
     { "cy",    "Welsh",         "Welsh.pattern",         2, 3 },
     { "zu",    "Zulu",          "Zulu.pattern",          2, 1 }, // defaulting to 2,1, left hyphenmin might need tweaking
@@ -1119,7 +1112,6 @@ TextLangCfg::TextLangCfg( lString32 lang_tag ) {
     _is_zh_SC = false;
     _is_zh_TC = false;
     _is_th = false; // Thai fork
-    _dict_word_break_func = NULL; // Thai fork (filled in below if Thai)
     if ( langStartsWith(lang_tag, "ja") ) {
         _is_ja_zh = true;
         _is_ja = true;
@@ -1146,14 +1138,11 @@ TextLangCfg::TextLangCfg( lString32 lang_tag ) {
         _is_ja_zh = true;
         _is_zh_TC = true;
     }
-    // Thai fork: detect Thai and wire up the dictionary-based word-break hook.
+    // Detect Thai for text layout.
     // Handles both ISO-639-1 "th" and ISO-639-2 "tha" (and any region subtag,
     // e.g. "th-TH").
     else if ( langStartsWith(lang_tag, "th", "tha") ) {
         _is_th = true;
-        #if defined(USE_LIBTHAI)
-        _dict_word_break_func = &thai_dict_break;
-        #endif
     }
     // CJK width adjustment tables
     if ( _is_ja ) {
