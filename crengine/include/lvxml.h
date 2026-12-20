@@ -407,6 +407,7 @@ private:
     bool ReadText();
 protected:
     bool m_citags;
+    bool m_epub_spine = false;
     bool m_allowHtml;
     bool m_fb2Only;
     bool m_svgOnly;
@@ -441,7 +442,7 @@ public:
     /// parses input stream
     virtual bool Parse();
     /// constructor
-    LVHTMLParser( LVStreamRef stream, LVXMLParserCallback * callback );
+    LVHTMLParser( LVStreamRef stream, LVXMLParserCallback * callback, bool epub_spine=false );
     /// destructor
     virtual ~LVHTMLParser();
 };

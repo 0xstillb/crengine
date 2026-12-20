@@ -3024,6 +3024,26 @@ bool LVXMLParser::Parse()
             break;
         case ps_lt:
             {
+                // Plain prose has many identical, attribute-free paragraphs.
+                // Keep the normal text parser (entities, whitespace, XPointers)
+                // and dispatch exactly the usual tag events.
+                if ( bodyStarted && m_epub_spine && m_read_buffer_len-m_read_buffer_pos >= 3 ) {
+                    const lChar32 *p = m_read_buffer + m_read_buffer_pos;
+                    if ( p[0]=='p' && p[1]=='>' ) {
+                        inXmlTag = false;
+                        m_callback->OnTagOpen(U"", U"p");
+                        m_callback->OnTagBody();
+                        m_read_buffer_pos += 2;
+                        m_state = ps_text;
+                        break;
+                    }
+                    if ( p[0]=='/' && p[1]=='p' && p[2]=='>' ) {
+                        m_callback->OnTagClose(U"", U"p");
+                        m_read_buffer_pos += 3;
+                        m_state = ps_text;
+                        break;
+                    }
+                }
                 if ( !SkipSpaces() )
                     break;
                 closeFlag = false;
@@ -5790,6 +5810,21 @@ bool LVXMLParser::ReadText()
         const lChar32 *limit = begin + (TEXT_SPLIT_SIZE - tlen);
         if (limit > end)
             limit = end;
+        // Common short prose text can be forwarded directly from the decoded
+        // buffer. Fall through for entities, controls and whitespace needing
+        // normalization. Never split a node at the buffer boundary.
+        if ( !tlen && !m_in_cdata && !m_in_html_style_tag && !m_in_html_script_tag &&
+                !pre_para_splitting && m_epub_spine && ptr < limit && *ptr > 32 ) {
+            const lChar32 *q = begin;
+            while ( q < limit && *q != '<' && *q != '&' && *q >= 32 && *q != 0xAD &&
+                    (*q != ' ' || (q > begin && q[-1] != ' ')) )
+                ++q;
+            if ( q > begin && q < limit && *q == '<' && q[-1] != ' ' ) {
+                m_read_buffer_pos += (q-begin) + 1;
+                m_callback->OnText(begin, (int)(q-begin), flags);
+                return true;
+            }
+        }
         // If m_eof (m_read_buffer_pos == m_read_buffer_len), this 'for' won't loop
         for (; ptr < limit; ++ptr) {
             lChar32 ch = *ptr;
@@ -6259,10 +6294,11 @@ bool LVHTMLParser::CheckFormat()
 }
 
 /// constructor
-LVHTMLParser::LVHTMLParser( LVStreamRef stream, LVXMLParserCallback * callback )
+LVHTMLParser::LVHTMLParser( LVStreamRef stream, LVXMLParserCallback * callback, bool epub_spine )
 : LVXMLParser( stream, callback )
 {
     m_citags = true;
+    m_epub_spine = epub_spine;
 }
 
 /// destructor

@@ -2211,25 +2211,7 @@ int lString8::rpos(const char * subStr) const
 /// find position of substring inside string, -1 if not found
 int lString8::pos(const char * subStr) const
 {
-    if (!subStr || !subStr[0])
-        return -1;
-    int l = lStr_len(subStr);
-    if (l > length())
-        return -1;
-    int dl = length() - l;
-    for (int i=0; i<=dl; i++)
-    {
-        int flg = 1;
-        for (int j=0; j<l; j++)
-            if (pchunk->buf8[i+j] != subStr[j])
-            {
-                flg = 0;
-                break;
-            }
-        if (flg)
-            return i;
-    }
-    return -1;
+    return pos(subStr, 0);
 }
 
 int lString8::pos(const lString8 & subStr, int startPos) const
@@ -2300,22 +2282,20 @@ int lString32::pos(const lString32 & subStr, int startPos) const
 /// find position of substring inside string, -1 if not found
 int lString8::pos(const char * subStr, int startPos) const
 {
-    if (!subStr || !subStr[0])
+    if (!subStr || !subStr[0] || startPos < 0 || startPos >= length())
         return -1;
-    int l = lStr_len(subStr);
-    if (l > length() - startPos)
-        return -1;
-    int dl = length() - l;
-    for (int i = startPos; i <= dl; i++) {
-        int flg = 1;
-        for (int j=0; j<l; j++)
-            if (pchunk->buf8[i+j] != subStr[j])
-            {
-                flg = 0;
-                break;
-            }
-        if (flg)
+    const int len = lStr_len(subStr);
+    const char *base = pchunk->buf8;
+    int i = startPos;
+    const int last = (int)length() - len;
+    while (i <= last) {
+        const char *match = (const char *)memchr(base+i, subStr[0], last-i+1);
+        if (!match)
+            break;
+        i = (int)(match-base);
+        if (memcmp(match, subStr, len) == 0)
             return i;
+        ++i;
     }
     return -1;
 }

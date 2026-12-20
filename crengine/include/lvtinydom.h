@@ -2711,9 +2711,6 @@ class StyleSheetCache {
     LVHashTable<lString32, LVStyleSheet *, true> files;
 
 public:
-    // Only retain the most recent small inline stylesheet.
-    lString32 inlineBase, inlineText;
-    LVStyleSheet *inlineSheet = nullptr;
     StyleSheetCache() : files(8) {}
 
     ~StyleSheetCache() {
@@ -2722,10 +2719,6 @@ public:
 
     void clear() {
         files.clear();
-        delete inlineSheet;
-        inlineSheet = nullptr;
-        inlineBase.clear();
-        inlineText.clear();
     }
 
     LVStyleSheet * get(lString32 file) {
@@ -2780,6 +2773,7 @@ private:
     bool _initial_partial_rendering_wanted; // set by frontend, for the next full rendering
     int  _initial_partial_rendering_min_text; // only if the document has more text than this
     lString32 _initial_partial_rendering_xpointer; // xpointer in the DocFragment to render
+    int _skeleton_cursor = 0;
     lUInt32 _window_body = 0;
     int _window_start = 0, _window_end = 0;
     void expandWindow(ldomNode * fragment);

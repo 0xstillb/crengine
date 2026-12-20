@@ -5130,25 +5130,6 @@ public:
         bool ret = false;
         if ( css.empty() )
             return ret;
-        if ( !_nestingLevel && css.length() <= 4096 && css.pos("@") < 0 ) {
-            StyleSheetCache &cache = _document->getStyleSheetCache();
-            if ( cache.inlineSheet && cache.inlineText == css && cache.inlineBase == codeBase ) {
-                dest.merge(*cache.inlineSheet);
-                return true;
-            }
-            LVStyleSheet *sheet = new LVStyleSheet(_document);
-            bool ok = sheet->parse(UnicodeToUtf8(css).c_str(), false, codeBase);
-            dest.merge(*sheet);
-            if ( ok ) {
-                delete cache.inlineSheet;
-                cache.inlineSheet = sheet;
-                cache.inlineText = css;
-                cache.inlineBase = codeBase;
-            } else {
-                delete sheet;
-            }
-            return ok;
-        }
         lString8 css8 = UnicodeToUtf8(css);
         const char * s = css8.c_str();
 
@@ -5654,6 +5635,7 @@ static void countSkeletonText( ldomNode * node, lUInt32 & nb_chars, lUInt32 & nb
 // Check if an initial partial rendering can and should be done, and prepare it
 bool ldomDocument::initSkeletonRendering()
 {
+    _skeleton_cursor = 0;
     _skeleton_target_fragment = 0;
     _skeleton_calib_fragment = 0;
     _skeleton_ratio_percent = 0;
@@ -5848,7 +5830,19 @@ int ldomDocument::getSkeletonEstimatedHeight( ldomNode * node, int width, int & 
     line_h = _def_font->getHeight() * getInterlineScaleFactor() / INTERLINE_SCALE_FACTOR_NO_SCALE;
     if ( line_h <= 0 )
         line_h = 1;
-    int idx = node->getNodeIndex();
+    // Layout visits spine siblings in order. Avoid scanning from sibling 0
+    // for every height estimate, including chapters skipped on first open.
+    int idx = -1;
+    if ( calibrated && _skeleton_rendering ) {
+        ldomNode * body = node->getParentNode();
+        int n = body->getChildCount();
+        while ( _skeleton_cursor < n && body->getChildNode(_skeleton_cursor) != node )
+            ++_skeleton_cursor;
+        if ( _skeleton_cursor < n )
+            idx = _skeleton_cursor++;
+    }
+    if ( idx < 0 )
+        idx = node->getNodeIndex();
     if ( idx < 0 || idx*2+1 >= _skeleton_fragments_text.length() )
         return line_h;
     lUInt32 nb_chars = _skeleton_fragments_text[idx*2];
@@ -20202,7 +20196,11 @@ int ldomNode::getChildIndex( lUInt32 dataIndex ) const
     case NT_ELEMENT:
         {
             tinyElement * me = NPELEM;
-            for ( int i=0; i<me->_children.length(); i++ ) {
+            // While importing a spine, the current element is usually the last.
+            int last = me->_children.length()-1;
+            if ( last >= 0 && (me->_children[last] & 0xFFFFFFF1) == dataIndex )
+                return last;
+            for ( int i=0; i<last; i++ ) {
                 if ( (me->_children[i] & 0xFFFFFFF1) == dataIndex ) {
                     // found
                     parentIndex = i;

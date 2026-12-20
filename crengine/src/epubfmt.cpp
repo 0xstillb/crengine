@@ -1639,7 +1639,7 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
                 if ( !stream.isNull() ) {
                     // Sniffing and parsing rewind a deflated entry. Inflate a short
                     // chapter once, releasing it before opening the next one.
-                    if ( spineItemsNb >= 100 && stream->GetSize() > 0 && stream->GetSize() <= 65536 ) {
+                    if ( spineItemsNb >= 100 && stream->GetSize() > 16384 && stream->GetSize() <= 65536 ) {
                         LVStreamRef copy = LVCreateMemoryStream(stream);
                         if ( !copy.isNull() ) {
                             copy->SetName(name.c_str());
@@ -1648,7 +1648,7 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
                             stream->SetPos(0);
                         }
                     }
-                    LVHTMLParser parser(stream, &appender);
+                    LVHTMLParser parser(stream, &appender, true);
                     if ( parser.CheckFormat() && parser.Parse() && appender.hasMetBaseTag() ) {
                         // CheckFormat() is not perfect (the two bytes "ul" in some encrypted stream
                         // will get CheckFormat() to succeed) and Parse() won't complain.
