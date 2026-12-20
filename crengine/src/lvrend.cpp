@@ -9036,6 +9036,18 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     cnt = 0; // skip children
                 }
                 for (int i=0; i<cnt; i++) {
+                    if ( nodeElementId == el_body && flow->isMainFlow() ) {
+                        int next = enode->getDocument()->skeletonSkipTo(enode, i);
+                        if ( next > i ) {
+                            int line;
+                            int height = enode->getDocument()->getSkeletonEstimatedHeight(
+                                enode->getParentNode(), width, line, false);
+                            int gap = (int)((lInt64)height * (next-i) / cnt);
+                            flow->addContentSpace(gap, line, false, false, false);
+                            i = next-1;
+                            continue;
+                        }
+                    }
                     ldomNode * child = enode->getChildNode( i );
                     if ( child->isText() ) {
                         // We may occasionally let empty text nodes among block elements,

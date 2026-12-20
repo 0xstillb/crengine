@@ -2711,6 +2711,9 @@ class StyleSheetCache {
     LVHashTable<lString32, LVStyleSheet *, true> files;
 
 public:
+    // Only retain the most recent small inline stylesheet.
+    lString32 inlineBase, inlineText;
+    LVStyleSheet *inlineSheet = nullptr;
     StyleSheetCache() : files(8) {}
 
     ~StyleSheetCache() {
@@ -2719,6 +2722,10 @@ public:
 
     void clear() {
         files.clear();
+        delete inlineSheet;
+        inlineSheet = nullptr;
+        inlineBase.clear();
+        inlineText.clear();
     }
 
     LVStyleSheet * get(lString32 file) {
@@ -2773,6 +2780,9 @@ private:
     bool _initial_partial_rendering_wanted; // set by frontend, for the next full rendering
     int  _initial_partial_rendering_min_text; // only if the document has more text than this
     lString32 _initial_partial_rendering_xpointer; // xpointer in the DocFragment to render
+    lUInt32 _window_body = 0;
+    int _window_start = 0, _window_end = 0;
+    void expandWindow(ldomNode * fragment);
     bool _skeleton_rendering; // while doing such an initial partial rendering
     bool _skeleton_state; // after it, until partial rerendering is disabled (DocFragments may not be rendered at all)
     lUInt32 _skeleton_target_fragment; // DataIndex of the DocFragment rendered (0 if none)
@@ -3018,6 +3028,11 @@ public:
         _initial_partial_rendering_xpointer = xpointer;
     }
     // Used by renderBlockElement(): whether this DocFragment should not be rendered, and its estimated height
+    int skeletonSkipTo(ldomNode * body, int i) const {
+        if ( !_skeleton_rendering || !_window_body || (lUInt32)body->getDataIndex() != _window_body )
+            return i;
+        return i < _window_start ? _window_start : i >= _window_end ? body->getChildCount() : i;
+    }
     bool isSkeletonRenderingSkipped( ldomNode * node ) {
         return _skeleton_rendering && (lUInt32)node->getDataIndex() != _skeleton_target_fragment
                                    && (lUInt32)node->getDataIndex() != _skeleton_calib_fragment;

@@ -5130,6 +5130,25 @@ public:
         bool ret = false;
         if ( css.empty() )
             return ret;
+        if ( !_nestingLevel && css.length() <= 4096 && css.pos("@") < 0 ) {
+            StyleSheetCache &cache = _document->getStyleSheetCache();
+            if ( cache.inlineSheet && cache.inlineText == css && cache.inlineBase == codeBase ) {
+                dest.merge(*cache.inlineSheet);
+                return true;
+            }
+            LVStyleSheet *sheet = new LVStyleSheet(_document);
+            bool ok = sheet->parse(UnicodeToUtf8(css).c_str(), false, codeBase);
+            dest.merge(*sheet);
+            if ( ok ) {
+                delete cache.inlineSheet;
+                cache.inlineSheet = sheet;
+                cache.inlineText = css;
+                cache.inlineBase = codeBase;
+            } else {
+                delete sheet;
+            }
+            return ok;
+        }
         lString8 css8 = UnicodeToUtf8(css);
         const char * s = css8.c_str();
 
@@ -5404,7 +5423,7 @@ bool ldomDocument::canBePartiallyRerendered() {
     ldomNode * node = getRootNode()->getChildNode(0);
     if ( node ) {
         // We need at least 2 <DocFragment> for partial rerenderings to have some benefit
-        if ( node->getChildCount() >= 2 && node->getChildNode(0)->getNodeId() == el_DocFragment ) {
+        if ( (node->getChildCount() >= 2 || (_window_body && node->getChildCount() == 1)) && node->getChildNode(0)->getNodeId() == el_DocFragment ) {
             return true;
             // Note: it may happen that the first DocFragment holds only a cover image, and
             // a second the full book content, which makes partial rerendering quite useless,
@@ -5444,6 +5463,7 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         _rerendering_delayed = false;
         _rendered_fragments.clear();
         _skeleton_state = false;
+        _window_body = 0;
         _nodeStyleHash = 0; // have it recomputed
         if ( did_some_partial_rerenderings ) {
             // Some partial rerenderings did happen: the rendering info
@@ -5641,7 +5661,8 @@ bool ldomDocument::initSkeletonRendering()
     if ( !BLOCK_RENDERING(getRenderBlockRenderingFlags(), ENHANCED) ) // (DocFragments are only skipped there)
         return false;
     ldomNode * body = getRootNode()->getChildNode(0);
-    if ( !body || body->getChildCount() < 2 )
+    _window_body = 0;
+    if ( !body || !body->getChildCount() )
         return false;
     int nb_fragments = body->getChildCount();
     // Resolve a resume target before allocating a cache or traversing the document.
@@ -5683,7 +5704,11 @@ bool ldomDocument::initSkeletonRendering()
             lUInt32 imported_length = _imported_epub_text_lengths.get(node->getDataIndex());
             if ( imported_length )
                 nb_chars = imported_length - 1;
-            countSkeletonText( node, nb_chars, nb_final, imported_length == 0 );
+            // Avoid walking offscreen chapter DOMs just to estimate line counts.
+            if ( imported_length && node != target )
+                nb_final = nb_chars / 120 + 1;
+            else
+                countSkeletonText( node, nb_chars, nb_final, imported_length == 0 );
         }
         _skeleton_fragments_text.add(nb_chars);
         _skeleton_fragments_text.add(nb_final);
@@ -5694,6 +5719,39 @@ bool ldomDocument::initSkeletonRendering()
         _skeleton_fragments_text.clear();
         return false;
     }
+    // Flat prose only. Keep real nodes and indices, including skipped paragraphs.
+    for ( int j=0; j<target->getChildCount(); j++ ) {
+        ldomNode * prose = target->getChildNode(j);
+        if ( !prose->isElement() || prose->getNodeId() != el_body || prose->getChildCount() < 512 )
+            continue;
+        int n = prose->getChildCount();
+        int anchor = 0;
+        if ( !_initial_partial_rendering_xpointer.empty() ) {
+            ldomNode * p = createXPointer(_initial_partial_rendering_xpointer).getNode();
+            while ( p && p->getParentNode() != prose )
+                p = p->getParentNode();
+            if ( !p )
+                break;
+            anchor = p->getNodeIndex();
+        }
+        bool flat = true;
+        for ( int k=0; k<n; k++ ) {
+            ldomNode * p = prose->getChildNode(k);
+            if ( !p->isElement() || p->getRendMethod()!=erm_final ||
+                 (p->getNodeId()!=el_p && (p->getNodeId()<el_h1 || p->getNodeId()>el_h6)) ) {
+                flat = false;
+                break;
+            }
+        }
+        if ( flat ) {
+            _window_body = prose->getDataIndex();
+            _window_start = anchor > 96 ? anchor-96 : 0;
+            _window_end = anchor+128 < n ? anchor+128 : n;
+        }
+        break;
+    }
+    if ( nb_fragments == 1 && !_window_body )
+        return false;
     if ( !hasCacheFile() ) {
         // The background render needs a cache to save the completed layout.
         createCacheFile();
@@ -5714,11 +5772,25 @@ bool ldomDocument::initSkeletonRendering()
     return true;
 }
 
+void ldomDocument::expandWindow(ldomNode * fragment)
+{
+    _window_body = 0;
+    _rendered_fragments.set(fragment->getDataIndex(), ~_doc_rendering_hash);
+}
+
 bool ldomDocument::ensureRenderedForPosition( ldomNode * node )
 {
     if ( !_skeleton_state || !_partial_rerendering_enabled || !node )
         return false;
     ldomNode * body = getRootNode()->getChildNode(0);
+    if ( _window_body ) {
+        ldomNode * prose = getTinyNode(_window_body);
+        ldomNode * p = node;
+        while ( p && p->getParentNode()!=prose )
+            p = p->getParentNode();
+        if ( p && (p->getNodeIndex() < _window_start || p->getNodeIndex() >= _window_end) )
+            expandWindow(prose->getParentNode());
+    }
     while ( node && node->getParentNode() != body )
         node = node->getParentNode();
     if ( !node || !node->isElement() || node->getNodeId() != el_DocFragment )
@@ -5750,6 +5822,15 @@ bool ldomDocument::ensureRenderedForRange( int y0, int y1 )
             node->getAbsRect(rc);
             if ( rc.top >= y1 )
                 break;
+            if ( _window_body && (lUInt32)node->getDataIndex() == _skeleton_target_fragment ) {
+                ldomNode * prose = getTinyNode(_window_body);
+                lvRect first, last;
+                prose->getChildNode(_window_start)->getAbsRect(first);
+                prose->getChildNode(_window_end-1)->getAbsRect(last);
+                if ( (_window_start && y0 <= first.bottom) ||
+                     (_window_end < prose->getChildCount() && y1 >= last.top) )
+                    expandWindow(node);
+            }
             if ( node->isElement() && node->getNodeId() == el_DocFragment && partialRender(node) ) {
                 rendered = true;
                 done_one = true;
@@ -22670,7 +22751,8 @@ LVImageSourceRef ldomNode::getObjectImageSource()
             return LVImageSourceRef();
         return ref;
     }
-    lString32 refName = getObjectImageRefName(true);
+    lString32 altrefName = getObjectImageRefName(false);
+    lString32 refName = DecodeHTMLUrlString(altrefName);
     if ( refName.empty() )
         return ref;
     ref = getDocument()->_urlImageMap.get(refName);
@@ -22680,9 +22762,7 @@ LVImageSourceRef ldomNode::getObjectImageSource()
         return ref;
     }
     // we should also try without percent decoding (for fb3, but may happen with bad other documents)
-    lString32 altrefName = getObjectImageRefName(false);
-    if ( altrefName.empty() )
-        return ref;
+
     if ( altrefName != refName ) {
         ref = getDocument()->_urlImageMap.get(altrefName);
         if (!ref.isNull()) {
