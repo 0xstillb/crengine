@@ -111,6 +111,17 @@ bool DetectEpubFormat( LVStreamRef stream )
     return true;
 }
 
+static ldomNode * resolveEpubNavigationTarget(ldomDocument * doc, const lString32 & href)
+{
+#if BUILD_LITE!=1
+    // A chapter link has an id on the placeholder. An internal anchor
+    // needs the owning XHTML before its id lookup.
+    if (doc->pendingEpubCount && href.startsWith("#_doc_fragment_") && href.pos("_ ") > 0)
+        return doc->createXPointer(href).getNode();
+#endif
+    return doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
+}
+
 void ReadEpubNcxToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc, ldomDocumentFragmentWriter & appender ) {
     if ( !mapRoot || !baseToc)
         return;
@@ -148,7 +159,7 @@ void ReadEpubNcxToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc
             printf("CRE WARNING: TOC item target fragment not found\n");
         }
         else {
-            target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
+            target = resolveEpubNavigationTarget(doc, href);
             if ( !target ) {
                 // Let's not ignore entries with an invalid target, they may have children.
                 // Also, if the anchor (ie. #top) is invalid, point to the docfragment itself.
@@ -158,7 +169,7 @@ void ReadEpubNcxToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc
                 if ( pos > 0 ) {
                     href = href.substr(0, pos);
                     href = appender.convertHref(href);
-                    target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
+                    target = resolveEpubNavigationTarget(doc, href);
                 }
                 // If still not found, let target be null (and lead us to page 0...), but allow
                 // it to have children
@@ -212,7 +223,7 @@ void ReadEpubNcxPageList( ldomDocument * doc, ldomNode * mapRoot, LVPageMap * pa
         href = appender.convertHref(href);
         if ( href.empty() || href[0]!='#' )
             continue;
-        ldomNode * target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
+        ldomNode * target = resolveEpubNavigationTarget(doc, href);
         if ( !target )
             continue;
         ldomXPointer ptr(target, 0);
@@ -249,7 +260,7 @@ void ReadEpubNavToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc
                 href = DecodeHTMLUrlString(href);
                 href = appender.convertHref(href);
                 if ( !href.empty() && href[0]=='#' ) {
-                    ldomNode * target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
+                    ldomNode * target = resolveEpubNavigationTarget(doc, href);
                     if ( target ) {
                         ldomXPointer ptr(target, 0);
                         tocItem = baseToc->addChild(title, ptr, lString32::empty_str);
@@ -310,7 +321,7 @@ void ReadEpubNavPageMap( ldomDocument * doc, ldomNode * mapRoot, LVPageMap * pag
                 href = DecodeHTMLUrlString(href);
                 href = appender.convertHref(href);
                 if ( !href.empty() && href[0]=='#' ) {
-                    ldomNode * target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
+                    ldomNode * target = resolveEpubNavigationTarget(doc, href);
                     if ( target ) {
                         ldomXPointer ptr(target, 0);
                         pageMap->addPage(title, ptr, lString32::empty_str);
@@ -341,7 +352,7 @@ void ReadEpubAdobePageMap( ldomDocument * doc, ldomNode * mapRoot, LVPageMap * p
         href = appender.convertHref(href);
         if ( href.empty() || href[0]!='#' )
             continue;
-        ldomNode * target = doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
+        ldomNode * target = resolveEpubNavigationTarget(doc, href);
         if ( !target )
             continue;
         ldomXPointer ptr(target, 0);
@@ -1654,6 +1665,8 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
             m_doc->epubPaths.set(name, cs32("_doc_fragment_") + fmt::decimal(i));
             estimates.add((lUInt32)(info->GetSize()/3 + 1));
         }
+        if (defer && !stream->enableIndependentReads())
+            defer = false;
         if (defer)
             appender.usePaths(m_doc->epubPaths);
         else

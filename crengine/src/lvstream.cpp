@@ -1026,7 +1026,14 @@ protected:
     //LVDirectoryContainer * m_parent;
     lvsize_t               m_size;
     lvpos_t                m_pos;
+    bool independentReads = false;
 public:
+#ifndef _WIN32
+    virtual bool enableIndependentReads() {
+        independentReads = m_mode == LVOM_READ;
+        return independentReads;
+    }
+#endif
     /// flushes unsaved data from buffers to file, with optional flush of OS buffers
     virtual lverror_t Flush( bool sync )
     {
@@ -1082,7 +1089,17 @@ public:
 #else
         if (m_fd == -1)
             return LVERR_FAIL;
-        ssize_t res = read( m_fd, buf, count );
+        // fork() shares the underlying file description, but not m_pos.
+        ssize_t res;
+        if (independentReads) {
+#if LVLONG_FILE_SUPPORT == 1
+            res = pread64(m_fd, buf, count, (off64_t)m_pos);
+#else
+            res = pread(m_fd, buf, count, (off_t)m_pos);
+#endif
+        } else {
+            res = read(m_fd, buf, count);
+        }
         if ( res!=(ssize_t)-1 ) {
             if (nBytesRead)
                 *nBytesRead = res;
@@ -1236,7 +1253,10 @@ public:
            res = cr3_lseek( m_fd, offset, SEEK_SET );
            break;
        case LVSEEK_CUR:
-           res = cr3_lseek( m_fd, offset, SEEK_CUR );
+           if (independentReads)
+               res = cr3_lseek(m_fd, m_pos + offset, SEEK_SET);
+           else
+               res = cr3_lseek(m_fd, offset, SEEK_CUR);
            break;
        case LVSEEK_END:
            res = cr3_lseek( m_fd, offset, SEEK_END );

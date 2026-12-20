@@ -127,6 +127,9 @@ class LVStream : public LVStorageObject
 {
 public:
 
+    // A forked renderer and the foreground must not share a file offset.
+    virtual bool enableIndependentReads() { return false; }
+
     /// Get read buffer (optimal for mmap)
     virtual LVStreamBufferRef GetReadBuffer( lvpos_t pos, lvpos_t size );
     /// Get read/write buffer (optimal for mmap)
