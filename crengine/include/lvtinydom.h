@@ -3031,6 +3031,8 @@ public:
     int skeletonSkipTo(ldomNode * body, int i) const {
         if ( !_skeleton_rendering || !_window_body || (lUInt32)body->getDataIndex() != _window_body )
             return i;
+        // The view may request page zero before restoring the bookmark.
+        if ( i < 64 ) return i;
         return i < _window_start ? _window_start : i >= _window_end ? body->getChildCount() : i;
     }
     bool isSkeletonRenderingSkipped( ldomNode * node ) {

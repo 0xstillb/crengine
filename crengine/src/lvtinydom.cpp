@@ -5704,11 +5704,7 @@ bool ldomDocument::initSkeletonRendering()
             lUInt32 imported_length = _imported_epub_text_lengths.get(node->getDataIndex());
             if ( imported_length )
                 nb_chars = imported_length - 1;
-            // Avoid walking offscreen chapter DOMs just to estimate line counts.
-            if ( imported_length && node != target )
-                nb_final = nb_chars / 120 + 1;
-            else
-                countSkeletonText( node, nb_chars, nb_final, imported_length == 0 );
+            countSkeletonText( node, nb_chars, nb_final, imported_length == 0 );
         }
         _skeleton_fragments_text.add(nb_chars);
         _skeleton_fragments_text.add(nb_final);
@@ -5745,7 +5741,7 @@ bool ldomDocument::initSkeletonRendering()
         }
         if ( flat ) {
             _window_body = prose->getDataIndex();
-            _window_start = anchor > 96 ? anchor-96 : 0;
+            _window_start = anchor > 192 ? anchor-96 : 0;
             _window_end = anchor+128 < n ? anchor+128 : n;
         }
         break;
@@ -5788,7 +5784,7 @@ bool ldomDocument::ensureRenderedForPosition( ldomNode * node )
         ldomNode * p = node;
         while ( p && p->getParentNode()!=prose )
             p = p->getParentNode();
-        if ( p && (p->getNodeIndex() < _window_start || p->getNodeIndex() >= _window_end) )
+        if ( p && ((p->getNodeIndex() >= 64 && p->getNodeIndex() < _window_start) || p->getNodeIndex() >= _window_end) )
             expandWindow(prose->getParentNode());
     }
     while ( node && node->getParentNode() != body )
@@ -5824,10 +5820,11 @@ bool ldomDocument::ensureRenderedForRange( int y0, int y1 )
                 break;
             if ( _window_body && (lUInt32)node->getDataIndex() == _skeleton_target_fragment ) {
                 ldomNode * prose = getTinyNode(_window_body);
-                lvRect first, last;
+                lvRect first, last, prefix;
                 prose->getChildNode(_window_start)->getAbsRect(first);
                 prose->getChildNode(_window_end-1)->getAbsRect(last);
-                if ( (_window_start && y0 <= first.bottom) ||
+                prose->getChildNode(63)->getAbsRect(prefix);
+                if ( (_window_start && y1 >= prefix.top && y0 <= first.bottom) ||
                      (_window_end < prose->getChildCount() && y1 >= last.top) )
                     expandWindow(node);
             }

@@ -1637,6 +1637,17 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
                 CRLog::debug("Checking fragment: %s", LCSTR(name));
                 LVStreamRef stream = m_arc->OpenStream(name.c_str(), LVOM_READ);
                 if ( !stream.isNull() ) {
+                    // Sniffing and parsing rewind a deflated entry. Inflate a short
+                    // chapter once, releasing it before opening the next one.
+                    if ( spineItemsNb >= 100 && stream->GetSize() > 0 && stream->GetSize() <= 65536 ) {
+                        LVStreamRef copy = LVCreateMemoryStream(stream);
+                        if ( !copy.isNull() ) {
+                            copy->SetName(name.c_str());
+                            stream = copy;
+                        } else {
+                            stream->SetPos(0);
+                        }
+                    }
                     LVHTMLParser parser(stream, &appender);
                     if ( parser.CheckFormat() && parser.Parse() && appender.hasMetBaseTag() ) {
                         // CheckFormat() is not perfect (the two bytes "ul" in some encrypted stream
