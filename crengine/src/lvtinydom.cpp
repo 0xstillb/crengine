@@ -9803,7 +9803,9 @@ ldomDocumentWriter::~ldomDocumentWriter()
     while (_currNode)
         _currNode = pop( _currNode, _currNode->getElement()->getNodeId() );
     if (_fragmentTarget) {
+#if BUILD_LITE!=1
         _document->_parsing = false;
+#endif
         return;
     }
 #if BUILD_LITE!=1
@@ -9908,7 +9910,8 @@ void ldomDocumentWriter::OnTagClose( const lChar32 *, const lChar32 * tagname, b
         // _currNode is now the parent
 
     #if MATHML_SUPPORT==1
-        if ( _currNode->_insideMathML ) {
+        // A deferred EPUB fragment is the outermost element of its writer.
+        if ( _currNode && _currNode->_insideMathML ) {
             // This may close wrapping mathBoxes
             _mathMLHelper.handleMathMLtag(this, MATHML_STEP_NODE_CLOSED, id);
         }
@@ -10464,7 +10467,7 @@ ldomXPointer ldomDocument::createXPointer( const lString32 & xPointerStr )
             while (end < xPointerStr.length() && end-start < 9 &&
                    xPointerStr[end] >= '0' && xPointerStr[end] <= '9')
                 end++;
-            if (end > start && (link || xPointerStr[end] == ']'))
+            if (end > start && (link || (end < xPointerStr.length() && xPointerStr[end] == ']')))
                 importEpubFragment(xPointerStr.substr(start, end-start).atoi() - (link ? 0 : 1));
         }
     }
