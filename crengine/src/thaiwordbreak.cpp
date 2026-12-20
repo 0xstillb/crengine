@@ -49,6 +49,7 @@
 
 #include "../include/thaiwordbreak.h"
 
+#include "../include/thaiwordversion.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -441,7 +442,8 @@ const int64_t COST_INF = (int64_t)1 << 60;
 struct Edge {
     int from;
     int to;
-    int64_t cost;
+    // Compute the weight from the span to keep edges compact (12 vs 24 bytes).
+    int64_t cost() const { return known ? 1 : ((int64_t)(to - from) << 32); }
     bool known;
     bool weak; // a known but weak word: no break on either side of it
     bool best; // on some best path
@@ -473,7 +475,6 @@ inline Edge makeEdge(int from, int to, bool known, bool weak) {
     Edge e;
     e.from = from;
     e.to = to;
-    e.cost = known ? 1 : ((int64_t)(to - from) << 32);
     e.known = known;
     e.weak = weak;
     e.best = false;
@@ -494,6 +495,7 @@ void segmentRun(const unsigned char * s, int n, std::vector<int> & breaks, std::
     init.stamp = -1;
     init.bnd = 1;
     init.in_unk = init.out_unk = init.left_bad = init.right_bad = init.weak_adj = 0;
+    if (_edges.capacity() < (size_t)n) _edges.reserve((size_t)n + n/2);
     _nodes.assign(n+2, init); // (n+1 for 'cross')
     Node * nodes = _nodes.data();
     for ( int k=1; k<n; k++ ) {
@@ -535,7 +537,7 @@ void segmentRun(const unsigned char * s, int n, std::vector<int> & breaks, std::
         int64_t f = nodes[ed.from].fwd;
         if ( f >= COST_INF )
             continue;
-        int64_t c = f + ed.cost;
+        int64_t c = f + ed.cost();
         if ( c < nodes[ed.to].fwd )
             nodes[ed.to].fwd = c;
     }
@@ -546,7 +548,7 @@ void segmentRun(const unsigned char * s, int n, std::vector<int> & breaks, std::
         int64_t b = nodes[ed.to].bwd;
         if ( b >= COST_INF )
             continue;
-        int64_t c = b + ed.cost;
+        int64_t c = b + ed.cost();
         if ( c < nodes[ed.from].bwd )
             nodes[ed.from].bwd = c;
     }
@@ -556,7 +558,7 @@ void segmentRun(const unsigned char * s, int n, std::vector<int> & breaks, std::
         Edge & ed = edges[e];
         if ( nodes[ed.from].fwd >= COST_INF || nodes[ed.to].bwd >= COST_INF )
             continue;
-        if ( nodes[ed.from].fwd + ed.cost + nodes[ed.to].bwd != best )
+        if ( nodes[ed.from].fwd + ed.cost() + nodes[ed.to].bwd != best )
             continue;
         ed.best = true;
         if ( ed.to - ed.from > 1 ) { // nodes from+1 .. to-1 are jumped over
@@ -648,7 +650,7 @@ uint32_t getHash() {
         return 0;
     // (Bump the version when changing how breaks are found, so documents
     // get re-rendered with the new line breaks.)
-    const uint32_t version = 2; // 2: fallback breaks
+    const uint32_t version = 3 ^ THAI_WORD_LIST_VERSION;
     uint32_t hash = 0x7A1 + version;
     for ( size_t i=0; i<_main_path.size(); i++ )
         hash = hash * 31 + (unsigned char)_main_path[i];
@@ -671,7 +673,7 @@ bool hasThai(const char32_t * text, int len) {
 }
 
 int findBreaks(const char32_t * text, int len, break_cb_t callback, void * ctx,
-               break_cb_t fallback_callback) {
+               break_cb_t fallback_callback, break_cb_t run_edge) {
     if ( _main_path.empty() || !text || len < 2 )
         return 0;
     int nb_breaks = 0;
@@ -685,6 +687,10 @@ int findBreaks(const char32_t * text, int len, break_cb_t callback, void * ctx,
         int start = i;
         while ( i < len && isThaiChar((uint32_t)text[i]) )
             i++;
+        if (run_edge) {
+            if (start > 0) run_edge(start-1,ctx);
+            if (i < len) run_edge(i-1,ctx);
+        }
         int run_len = i - start;
         if ( run_len < 2 )
             continue;

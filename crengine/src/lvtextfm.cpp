@@ -26,7 +26,8 @@
 #include "../include/lvtinydom.h"
 #include "../include/lvrend.h"
 #include "../include/textlang.h"
-#include "../include/thaiwordbreak.h"
+#include "../include/thailinepolicy.h"
+#include <algorithm>
 #include "../include/renderutil.h"
 #endif
 
@@ -1755,11 +1756,29 @@ public:
         }
         #if (USE_LIBUNIBREAK==1)
         // Segment across inline markup so a change of text node does not split a Thai word.
-        if ( ThaiWordBreak::isEnabled() && ThaiWordBreak::hasThai(m_text, m_length) ) {
+        if ( ThaiWordBreak::isEnabled() ) {
+            struct Context { const lChar32 *text; lUInt16 *flags; int len; };
+            Context data = { m_text, m_flags, m_length };
             ThaiWordBreak::findBreaks(m_text, m_length, [](int pos, void * ctx) {
-                static_cast<lUInt16 *>(ctx)[pos] |= LCHAR_ALLOW_WRAP_AFTER;
-            }, m_flags, [](int pos, void * ctx) {
-                static_cast<lUInt16 *>(ctx)[pos] |= LCHAR_ALLOW_FALLBACK_WRAP_AFTER;
+                Context &d = *static_cast<Context *>(ctx);
+                d.flags[pos] |= ThaiWordBreak::preferJoined(d.text, pos+1)
+                    ? LCHAR_THAI_KEEP_TOGETHER : LCHAR_ALLOW_WRAP_AFTER;
+            }, &data, [](int pos, void * ctx) {
+                static_cast<Context *>(ctx)->flags[pos] |= LCHAR_ALLOW_FALLBACK_WRAP_AFTER;
+            }, [](int pos, void * ctx) {
+                Context &d = *static_cast<Context *>(ctx);
+                lUInt16 &flags = d.flags[pos];
+                if ((flags | d.flags[pos+1]) & (LCHAR_IS_OBJECT | LCHAR_IS_TO_IGNORE | LCHAR_MANDATORY_NEWLINE))
+                    return;
+                switch (ThaiWordBreak::edge(d.text, pos+1, d.len)) {
+                    case ThaiWordBreak::Glue: flags &= ~LCHAR_ALLOW_WRAP_AFTER; break;
+                    case ThaiWordBreak::Allow: flags |= LCHAR_ALLOW_WRAP_AFTER; break;
+                    case ThaiWordBreak::PreferTogether:
+                        if (flags & LCHAR_ALLOW_WRAP_AFTER)
+                            flags = (flags & ~LCHAR_ALLOW_WRAP_AFTER) | LCHAR_THAI_KEEP_TOGETHER;
+                        break;
+                    default: break;
+                }
             });
         }
         #endif
@@ -2795,11 +2814,11 @@ public:
                 if ( gaps > 0 ) {
                     word->_top_to_baseline = gaps;
                     nb_glyph_gaps += gaps;
-                    // Don't let glyphs get further apart than 1/3 em: on lines with
+                    // Don't let glyphs get further apart than 1/6 em: on lines with
                     // few glyphs (ie. before a long unbreakable word), the spaces
                     // and word boundaries will get the remaining extra width.
                     LVFont * font = (LVFont *)m_pbuffer->srctext[word->src_text_index].t.font;
-                    word->_baseline_to_bottom = font ? font->getSize() / 3 : 0;
+                    word->_baseline_to_bottom = font ? font->getSize() / 6 : 0;
                 }
             }
             if ( i < nb_words-1 && (word->flags & LTEXT_WORD_CAN_ADD_SPACE_AFTER) )
@@ -2839,6 +2858,10 @@ public:
         int addSpaceDiv = 0;
         int addSpaceMod = 0;
         if ( nb_points > 0 ) {
+            // Avoid transferring excessive tracking to a single enormous gap.
+            // Leave a ragged edge on unusually sparse lines.
+            if (frmline->height > 0)
+                remaining = (int)std::min((long long)remaining, (long long)nb_points * frmline->height / 2);
             addSpaceDiv = remaining / nb_points;
             addSpaceMod = remaining % nb_points;
         }
@@ -4020,7 +4043,7 @@ public:
                               || (m_flags[wstart] & LCHAR_IS_CJK) // a CJK char makes its own word
                               || (m_flags[i] & LCHAR_IS_CJK) // a CJK char ends previous word
                               || ( thai_justify && !(m_flags[i] & LCHAR_IS_CLUSTER_TAIL)
-                                    && (m_flags[i-1] & (LCHAR_ALLOW_WRAP_AFTER | LCHAR_ALLOW_FALLBACK_WRAP_AFTER))
+                                    && (m_flags[i-1] & (LCHAR_ALLOW_WRAP_AFTER | LCHAR_ALLOW_FALLBACK_WRAP_AFTER | LCHAR_THAI_KEEP_TOGETHER))
                                     && isThaiJustifyChar(m_text[i-1]) && isThaiJustifyChar(m_text[i]) )
                              ) ) {
                 // New HTML source node, space met just before, last word, or CJK char:
@@ -5188,6 +5211,8 @@ public:
             int lastNormalWrap = -1;
             #if (USE_LIBUNIBREAK==1)
             int lastFallbackWrap = -1;
+            int lastJoinedWrap = -1;
+            int lastThaiSpace = -1;
             #endif
             int lastDeprecatedWrap = -1; // Different usage whether USE_LIBUNIBREAK or not (see below)
             int lastHyphWrap = -1;
@@ -5422,6 +5447,8 @@ public:
                 }
                 #if (USE_LIBUNIBREAK==1)
                 // Note: with libunibreak, we can't assume anymore that LCHAR_ALLOW_WRAP_AFTER is synonym to IS_SPACE.
+                if ((flags & LCHAR_THAI_KEEP_TOGETHER) && !(flags & LCHAR_DEPRECATED_WRAP_AFTER))
+                    lastJoinedWrap = i;
                 if ((flags & LCHAR_ALLOW_FALLBACK_WRAP_AFTER) && !(flags & LCHAR_DEPRECATED_WRAP_AFTER)) {
                     lastFallbackWrap = i;
                 }
@@ -5434,6 +5461,8 @@ public:
                     }
                     else {
                         lastNormalWrap = i;
+                        if ((flags & LCHAR_IS_SPACE) && i > pos && ThaiWordBreak::isEnabled() && ThaiWordBreak::isThaiChar(m_text[i-1]))
+                            lastThaiSpace = i;
                     }
                 }
                 #else
@@ -5550,10 +5579,25 @@ public:
                     lastNormalWrap = lastDeprecatedWrap;
                 }
             #endif
+            #if (USE_LIBUNIBREAK==1)
+            // Prefer a nearby phrase boundary if it costs at most 4% of a line.
+            if (lastMandatoryWrap < 0 && lastThaiSpace > pos && lastThaiSpace < lastNormalWrap
+                    && ThaiWordBreak::isThaiChar(m_text[lastNormalWrap])
+                    && maxWidth - (x + m_widths[lastThaiSpace] - w0) <= maxWidth/25)
+                lastNormalWrap = lastThaiSpace;
+            #endif
             int normalWrapWidth = lastNormalWrap > 0 ? x + m_widths[lastNormalWrap]-w0 : 0;
             int unusedSpace = maxWidth - normalWrapWidth;
             int unusedPercent = maxWidth > 0 ? unusedSpace * 100 / maxWidth : 0;
             #if (USE_LIBUNIBREAK==1)
+                // Short prefixes can separate before we resort to uncertain boundaries.
+                if (lastMandatoryWrap < 0 && lastJoinedWrap > lastNormalWrap && lastJoinedWrap < m_length-1
+                        && (lastNormalWrap < 0 || unusedPercent > m_pbuffer->unused_space_threshold_percent/2)) {
+                    lastNormalWrap = lastJoinedWrap;
+                    normalWrapWidth = x + m_widths[lastNormalWrap] - w0;
+                    unusedSpace = maxWidth - normalWrapWidth;
+                    unusedPercent = maxWidth > 0 ? unusedSpace * 100 / maxWidth : 0;
+                }
                 if (lastMandatoryWrap < 0 && lastFallbackWrap > lastNormalWrap && lastFallbackWrap < m_length - 1
                         && unusedPercent > m_pbuffer->unused_space_threshold_percent) {
                     lastNormalWrap = lastFallbackWrap;

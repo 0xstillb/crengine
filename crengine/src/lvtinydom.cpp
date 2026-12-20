@@ -250,6 +250,7 @@ enum CacheFileBlockType {
 #include "../include/lvdocviewprops.h"
 #include "../include/renderutil.h"
 #include "../include/thaiwordbreak.h"
+#include <chrono>
 #if USE_UTF8PROC == 1
 #include <utf8proc.h>
 #endif
@@ -5619,8 +5620,12 @@ static void countSkeletonText( ldomNode * node, lUInt32 & nb_chars, lUInt32 & nb
     int m = node->getRendMethod();
     if ( m == erm_invisible )
         return;
-    if ( m == erm_final )
+    if ( m == erm_final ) {
         nb_final++;
+        // Only estimating height. Inline descendants are already included in the import count.
+        if ( !count_text )
+            return;
+    }
     int cnt = node->getChildCount();
     for ( int i=0; i<cnt; i++ )
         countSkeletonText( node->getChildNode(i), nb_chars, nb_final, count_text );
@@ -5639,6 +5644,34 @@ bool ldomDocument::initSkeletonRendering()
     if ( !body || body->getChildCount() < 2 )
         return false;
     int nb_fragments = body->getChildCount();
+    // Resolve a resume target before allocating a cache or traversing the document.
+    // A stale pointer must not turn the cover into the only fully rendered fragment.
+    ldomNode * target = body->getChildNode(0);
+    if ( !_initial_partial_rendering_xpointer.empty() ) {
+        ldomXPointer xp = createXPointer(_initial_partial_rendering_xpointer);
+        target = xp.getNode();
+        while ( target && target->getParentNode() != body )
+            target = target->getParentNode();
+    }
+    if ( !target || !target->isElement() || target->getNodeId() != el_DocFragment )
+        return false;
+
+    // Fast rejection for short EPUBs with complete import measurements. On cache
+    // loads or other formats the table may be empty, so retain the exact fallback.
+    int min_text = _initial_partial_rendering_min_text;
+    if ( min_text == 500000 && nb_fragments >= 100 )
+        min_text = 350000;
+    lUInt32 measured = 0;
+    for ( int i=0; i<nb_fragments; ++i ) {
+        lUInt32 length = _imported_epub_text_lengths.get(body->getChildNode(i)->getDataIndex());
+        if ( !length )
+            break;
+        measured += length - 1;
+        if ( measured >= (lUInt32)min_text )
+            break;
+        if ( i == nb_fragments-1 )
+            return false;
+    }
     // Count the text in each DocFragment, to estimate their heights
     lUInt32 total = 0;
     _skeleton_fragments_text.reserve(nb_fragments*2);
@@ -5656,8 +5689,8 @@ bool ldomDocument::initSkeletonRendering()
         _skeleton_fragments_text.add(nb_final);
         total += nb_chars;
     }
-    if ( (int)total < _initial_partial_rendering_min_text ) {
-        CRLog::info("Initial partial rendering not done: not enough text (%d < %d)", total, _initial_partial_rendering_min_text);
+    if ( (int)total < min_text ) {
+        CRLog::info("Initial partial rendering not done: not enough text (%d < %d)", total, min_text);
         _skeleton_fragments_text.clear();
         return false;
     }
@@ -5669,19 +5702,7 @@ bool ldomDocument::initSkeletonRendering()
         _skeleton_fragments_text.clear();
         return false;
     }
-    // Find the DocFragment to render
-    ldomNode * target = NULL;
-    if ( !_initial_partial_rendering_xpointer.empty() ) {
-        ldomXPointer xp = createXPointer(_initial_partial_rendering_xpointer);
-        ldomNode * node = xp.getNode();
-        while ( node && node->getParentNode() != body )
-            node = node->getParentNode();
-        target = node;
-    }
-    if ( !target ) // start of the book
-        target = body->getChildNode(0);
-    if ( target && target->isElement() && target->getNodeId() == el_DocFragment )
-        _skeleton_target_fragment = target->getDataIndex();
+    _skeleton_target_fragment = target->getDataIndex();
     // Calibrate only if the fragment we already need is representative.
     // Laying out another chapter here would delay the page the user is waiting for.
     if ( _skeleton_target_fragment ) {
@@ -5909,6 +5930,7 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
         _stylesheet.push();
         CRLog::trace("Init node styles...");
         applyDocumentStyleSheet();
+        auto style_start = std::chrono::steady_clock::now();
         getRootNode()->initNodeStyleRecursive( callback );
         _styleSheetCache.clear();
         CRLog::trace("Restoring stylesheet...");
@@ -5916,6 +5938,7 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
 
         CRLog::trace("init render method...");
         getRootNode()->initNodeRendMethodRecursive();
+        CRLog::info("ThaiPerf styles_ms=%d", (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-style_start).count());
 
 //        getRootNode()->setFont( _def_font );
 //        getRootNode()->setStyle( _def_style );
@@ -5962,7 +5985,9 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
         //updateStyles();
         CRLog::trace("rendering...");
         _skeleton_rendering = skeleton;
+        auto layout_start = std::chrono::steady_clock::now();
         renderBlockElement( context, getRootNode(), 0, y0, width, usable_left_overflow, usable_right_overflow );
+        CRLog::info("ThaiPerf layout_ms=%d partial=%d", (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-layout_start).count(), (int)skeleton);
         _skeleton_rendering = false;
         _rendered = true;
     #if 0 //def _DEBUG

@@ -1,3 +1,4 @@
+#include <chrono>
 #include "crsetup.h"
 
 #include "../include/epubfmt.h"
@@ -1045,6 +1046,7 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
             CacheLoadingCallback * formatCallback, bool metadataOnly,
             const elem_def_t * node_scheme, const attr_def_t * attr_scheme, const ns_def_t * ns_scheme )
 {
+    auto import_start = std::chrono::steady_clock::now();
     LVContainerRef arc = LVOpenArchieve( stream );
     if ( arc.isNull() )
         return false; // not a ZIP archive
@@ -1609,6 +1611,7 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
             //CRLog::trace("subst: %s => %s", LCSTR(name), LCSTR(subst));
         }
     }
+    auto spine_start = std::chrono::steady_clock::now();
     int lastProgressPercent = 5;
     for ( size_t i=0; i<spineItemsNb; i++ ) {
         if ( progressCallback ) {
@@ -1873,7 +1876,9 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
 
     writer.OnTagClose(U"", U"body");
     writer.OnStop();
-    CRLog::debug("EPUB: %d documents merged", fragmentCount);
+    CRLog::info("ThaiPerf archive_opf_ms=%d spine_dom_ms=%d fragments=%d",
+        (int)std::chrono::duration_cast<std::chrono::milliseconds>(spine_start-import_start).count(),
+        (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-spine_start).count(), fragmentCount);
 
     // fragmentCount is not fool proof, best to check if we really made
     // some DocFragments children of <RootNode><body>

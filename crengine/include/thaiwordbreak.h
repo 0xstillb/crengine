@@ -46,6 +46,7 @@ void setMainDictPath(const char * path, const char * weak_path = NULL);
 /// Load the user word list (same format, additional words to the main one).
 /// It is loaded immediately (it's expected to be small).
 /// An empty path (or NULL) clears it.
+/// Optional run_edge receives the index BEFORE each Thai run edge inside the paragraph.
 /// Returns the number of words loaded, or -1 if the file could not be read.
 int setUserDict(const char * path);
 
@@ -84,7 +85,7 @@ bool hasThai(const char32_t * text, int len);
 /// text not in the dictionary or a weak word, nor inside a cluster.
 /// Returns the number of (normal) breaks reported.
 int findBreaks(const char32_t * text, int len, break_cb_t callback, void * ctx,
-               break_cb_t fallback_callback = NULL);
+               break_cb_t fallback_callback = NULL, break_cb_t run_edge = NULL);
 
 /// Free the main word list and work buffers (the configuration is kept:
 /// the main word list will be loaded again if needed, the user words stay).
