@@ -1042,6 +1042,42 @@ LVStreamRef GetEpubCoverpage(LVContainerRef arc)
     return coverPageImageStream;
 }
 
+#if BUILD_LITE!=1
+void ldomDocument::importEpubFragment(int index)
+{
+    if (index < 0 || index >= pendingEpubNodes.length() || !pendingEpubNodes[index])
+        return;
+    ldomNode * frag = pendingEpubNodes[index];
+    pendingEpubNodes[index] = NULL;
+    pendingEpubCount--;
+    lString32 name = frag->getAttributeValue("Source");
+    epubSpineReads++;
+    LVStreamRef stream = getContainer()->OpenStream(name.c_str(), LVOM_READ);
+    if (!stream.isNull()) {
+        ldomDocumentWriter writer(this, false, frag);
+        ldomDocumentFragmentWriter appender(&writer, cs32("body"), cs32("DocFragment"), lString32::empty_str);
+        appender.usePaths(epubPaths);
+        appender.setCodeBase(name);
+        LVHTMLParser parser(stream, &appender, true);
+        if (parser.CheckFormat() && parser.Parse() && appender.hasMetBaseTag()) {
+            writer.OnStop();
+            recordImportedEpubTextLength(frag->getDataIndex(), appender.getBodyTextLength());
+            return;
+        }
+    }
+    epubImportFailed = true;
+    CRLog::error("Failed to import deferred EPUB item %s", LCSTR(name));
+}
+
+void ldomDocument::finishEpubImport()
+{
+    for (int i = 0; i < pendingEpubNodes.length(); ++i)
+        importEpubFragment(i);
+    pendingEpubNodes.clear();
+    epubPaths.clear();
+}
+#endif
+
 bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCallback * progressCallback,
             CacheLoadingCallback * formatCallback, bool metadataOnly,
             const elem_def_t * node_scheme, const attr_def_t * attr_scheme, const ns_def_t * ns_scheme )
@@ -1601,13 +1637,39 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
     writer.OnTagOpenNoAttr(U"", U"body");
     int fragmentCount = 0;
     size_t spineItemsNb = spineItems.length();
+#if BUILD_LITE!=1
+    bool defer = m_doc->deferEpubSpine && spineItemsNb >= 500 &&
+                 m_doc->getDOMVersionRequested() >= 20240114;
+    LVArray<lUInt32> estimates;
+    if (defer) {
+        for (size_t i = 0; i < spineItemsNb; ++i) {
+            lString32 name = LVCombinePaths(codeBase, spineItems[i]->href);
+            const LVContainerItemInfo * info = m_arc->GetObjectInfo(name);
+            if (!spineItems[i]->is_xhtml || spineItems[i]->nonlinear || !info ||
+                    !info->GetSize() || info->GetSize() > 1048576 ||
+                    !m_doc->epubPaths.get(name).empty()) {
+                defer = false;
+                break;
+            }
+            m_doc->epubPaths.set(name, cs32("_doc_fragment_") + fmt::decimal(i));
+            estimates.add((lUInt32)(info->GetSize()/3 + 1));
+        }
+        if (defer)
+            appender.usePaths(m_doc->epubPaths);
+        else
+            m_doc->epubPaths.clear();
+    }
+#endif
     for ( size_t i=0; i<spineItemsNb; i++ ) {
         if (relaxed_spine || spineItems[i]->is_xhtml) {
             // ldomDocumentFragmentWriter will get all id=, href=, src=... prefixed
             // with _doc_fragment_n, so they are unique in this single DOM.
             lString32 name = LVCombinePaths(codeBase, spineItems[i]->href);
             lString32 subst = cs32("_doc_fragment_") + fmt::decimal(i);
-            appender.addPathSubstitution( name, subst );
+#if BUILD_LITE!=1
+            if (!defer)
+#endif
+                appender.addPathSubstitution( name, subst );
             //CRLog::trace("subst: %s => %s", LCSTR(name), LCSTR(subst));
         }
     }
@@ -1634,6 +1696,25 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
                 appender.setCodeBase( name );
                 appender.setNonLinearFlag(spineItems[i]->nonlinear);
                 appender.setFragmentType(); // unset
+#if BUILD_LITE!=1
+                if (defer) {
+                    if (i > 0) {
+                        ldomNode * frag = writer.OnTagOpen(U"", U"DocFragment");
+                        writer.OnAttribute(U"", U"id", m_doc->epubPaths.get(name).c_str());
+                        writer.OnAttribute(U"", U"Source", name.c_str());
+                        writer.OnTagBody();
+                        writer.OnTagClose(U"", U"DocFragment");
+                        frag->setRendMethod(erm_block);
+                        m_doc->recordImportedEpubTextLength(frag->getDataIndex(), estimates[i]);
+                        m_doc->pendingEpubNodes.add(frag);
+                        m_doc->pendingEpubCount++;
+                        fragmentCount++;
+                        continue;
+                    }
+                    m_doc->pendingEpubNodes.add((ldomNode *)NULL);
+                }
+                m_doc->epubSpineReads++;
+#endif
                 CRLog::debug("Checking fragment: %s", LCSTR(name));
                 LVStreamRef stream = m_arc->OpenStream(name.c_str(), LVOM_READ);
                 if ( !stream.isNull() ) {

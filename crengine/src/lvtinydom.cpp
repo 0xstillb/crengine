@@ -5437,7 +5437,9 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         }
     }
     else if ( !enable && _partial_rerendering_enabled ) {
-        bool did_some_partial_rerenderings = _partial_rerenderings_count > 0;
+        bool did_some_partial_rerenderings = _partial_rerenderings_count > 0 || pendingEpubCount;
+        if (pendingEpubCount)
+            finishEpubImport();
         _partial_rerendering_enabled = false;
         _partial_rerendering_fake_node_style_hash = 0;
         _partial_rerenderings_count = 0;
@@ -5467,6 +5469,8 @@ bool ldomDocument::partialRender( ldomNode * node ) {
         // Already partially rendered for the current _doc_rendering_hash
         return false;
     }
+    if (pendingEpubCount)
+        importEpubFragment(node->getNodeIndex());
     _rendered_fragments.set(node->getDataIndex(), _doc_rendering_hash);
 
     // As the reference absolute y (start of the height section what we'll be replacing),
@@ -5686,7 +5690,12 @@ bool ldomDocument::initSkeletonRendering()
             lUInt32 imported_length = _imported_epub_text_lengths.get(node->getDataIndex());
             if ( imported_length )
                 nb_chars = imported_length - 1;
-            countSkeletonText( node, nb_chars, nb_final, imported_length == 0 );
+            if (i < pendingEpubNodes.length() && pendingEpubNodes[i] == node) {
+                node->setRendMethod(erm_block);
+                nb_final = 1 + nb_chars / 140;
+            }
+            else
+                countSkeletonText( node, nb_chars, nb_final, imported_length == 0 );
         }
         _skeleton_fragments_text.add(nb_chars);
         _skeleton_fragments_text.add(nb_final);
@@ -6028,6 +6037,8 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
         // If the cached layout was rejected, finish the replacement layout in this render.
         bool skeleton = initial_partial_rendering_wanted && !was_just_rendered_from_cache
                         && !_partial_rerendering_enabled && initSkeletonRendering();
+        if (!skeleton && pendingEpubCount)
+            finishEpubImport();
         if ( callback ) {
             callback->OnFormatStart();
         }
@@ -9779,6 +9790,8 @@ ldomNode * ldomDocumentWriter::OnTagOpen( const lChar32 * nsname, const lChar32 
     //    _parser->Stop();
     //}
     _currNode = new ldomElementWriter( _document, nsid, id, _currNode );
+    if (_fragmentTarget && !_currNode->_parent && id == el_DocFragment)
+        _currNode->_element = _fragmentTarget;
     _flags = _currNode->getFlags();
     //logfile << " !o!\n";
     //return _currNode->getElement();
@@ -9789,6 +9802,10 @@ ldomDocumentWriter::~ldomDocumentWriter()
 {
     while (_currNode)
         _currNode = pop( _currNode, _currNode->getElement()->getNodeId() );
+    if (_fragmentTarget) {
+        _document->_parsing = false;
+        return;
+    }
 #if BUILD_LITE!=1
     if ( _document->isDefStyleSet() ) {
         if ( _popStyleOnFinish )
@@ -9997,15 +10014,18 @@ void ldomDocumentWriter::OnEncoding( const lChar32 *, const lChar32 *)
 {
 }
 
-ldomDocumentWriter::ldomDocumentWriter(ldomDocument * document, bool headerOnly)
-    : _document(document), _currNode(NULL), _errFlag(false), _headerOnly(headerOnly), _popStyleOnFinish(false), _flags(0), _inHeadStyle(false)
+ldomDocumentWriter::ldomDocumentWriter(ldomDocument * document, bool headerOnly, ldomNode * fragmentTarget)
+    : _document(document), _currNode(NULL), _fragmentTarget(fragmentTarget), _errFlag(false), _headerOnly(headerOnly), _popStyleOnFinish(false), _flags(0), _inHeadStyle(false)
 {
     _headStyleText.clear();
     _stylesheetLinks.clear();
     _stylesheetLinksMediaConditions.clear();
     _stopTagId = 0xFFFE;
-    IS_FIRST_BODY = true;
+    if (!_fragmentTarget)
+        IS_FIRST_BODY = true;
     _document->_parsing = true;
+    if (_fragmentTarget)
+        return;
 
 #if BUILD_LITE!=1
     if ( _document->isDefStyleSet() ) {
@@ -10434,6 +10454,21 @@ ldomXPointer ldomXPointer::relative( lString32 relativePath )
 /// create xpointer from pointer string
 ldomXPointer ldomDocument::createXPointer( const lString32 & xPointerStr )
 {
+#if BUILD_LITE!=1
+    if (pendingEpubCount) {
+        // Normalized XPointers use one-based indices. Links use zero-based ids.
+        bool link = xPointerStr.startsWith("#_doc_fragment_");
+        int start = link ? 15 : xPointerStr.pos("DocFragment[") + 12;
+        if (link || start >= 12) {
+            int end = start;
+            while (end < xPointerStr.length() && end-start < 9 &&
+                   xPointerStr[end] >= '0' && xPointerStr[end] <= '9')
+                end++;
+            if (end > start && (link || xPointerStr[end] == ']'))
+                importEpubFragment(xPointerStr.substr(start, end-start).atoi() - (link ? 0 : 1));
+        }
+    }
+#endif
     if ( xPointerStr[0]=='#' ) {
         lString32 id = xPointerStr.substr(1);
         lUInt32 idid = getAttrValueIndex(id.c_str());
@@ -16961,7 +16996,7 @@ lString32 ldomDocumentFragmentWriter::convertHref( lString32 href )
 
     if (href[0] == '#') {
         // Link to anchor in the same docFragment
-        lString32 replacement = pathSubstitutions.get(filePathName);
+        lString32 replacement = paths->get(filePathName);
         if (replacement.empty())
             return href;
         lString32 p = cs32("#") + replacement + "_" + " " + href.substr(1);
@@ -16988,14 +17023,14 @@ lString32 ldomDocumentFragmentWriter::convertHref( lString32 href )
         p = codeBasePrefix;
     }
     else {
-        lString32 replacement = pathSubstitutions.get(LVCombinePaths(codeBase, p));
+        lString32 replacement = paths->get(LVCombinePaths(codeBase, p));
         //CRLog::trace("href %s -> %s", LCSTR(p), LCSTR(replacement));
         if ( !replacement.empty() )
             p = replacement;
         else {
             // Try again after DecodeHTMLUrlString()
             p = DecodeHTMLUrlString(p);
-            replacement = pathSubstitutions.get(LVCombinePaths(codeBase, p));
+            replacement = paths->get(LVCombinePaths(codeBase, p));
             if ( !replacement.empty() )
                 p = replacement;
             else
@@ -17018,11 +17053,11 @@ lString32 ldomDocumentFragmentWriter::convertHref( lString32 href )
 void ldomDocumentFragmentWriter::setCodeBase( lString32 fileName )
 {
     filePathName = fileName;
-    codeBasePrefix = pathSubstitutions.get(fileName);
+    codeBasePrefix = paths->get(fileName);
     codeBase = LVExtractPath(filePathName);
     if ( codeBasePrefix.empty() ) {
         CRLog::trace("codeBasePrefix is empty for path %s", LCSTR(fileName));
-        codeBasePrefix = pathSubstitutions.get(fileName);
+        codeBasePrefix = paths->get(fileName);
     }
 }
 
@@ -18797,6 +18832,9 @@ static const char * styles_magic = "CRSTYLES";
 /// saves changes to cache file, limited by time interval (can be called again to continue after TIMEOUT)
 ContinuousOperationResult ldomDocument::saveChanges( CRTimerUtil & maxTime, LVDocViewCallback * progressCallback )
 {
+    // Never serialize incomplete placeholders as a valid full document.
+    if (pendingEpubCount || epubImportFailed)
+        return CR_ERROR;
     if ( !_cacheFile )
         return CR_DONE;
 

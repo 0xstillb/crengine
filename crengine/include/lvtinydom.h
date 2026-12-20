@@ -3009,6 +3009,15 @@ public:
     }
     bool partialRender( ldomNode * node );
 
+    // Experimental. Each slot corresponds to one stable DocFragment.
+    bool deferEpubSpine = false;
+    int epubSpineReads = 0;
+    int pendingEpubCount = 0;
+    bool epubImportFailed = false;
+    LVArray<ldomNode *> pendingEpubNodes;
+    LVHashTable<lString32, lString32> epubPaths{16};
+    void importEpubFragment(int index);
+    void finishEpubImport();
     void clearImportedEpubTextLengths() { _imported_epub_text_lengths.clear(); }
     void recordImportedEpubTextLength(lUInt32 fragment, lUInt32 length) {
         _imported_epub_text_lengths.set(fragment, length + 1); // zero means no measurement
@@ -3145,6 +3154,7 @@ protected:
     ldomDocument * _document;
     //ldomElement * _currNode;
     ldomElementWriter * _currNode;
+    ldomNode * _fragmentTarget;
     bool _errFlag;
     bool _headerOnly;
     bool _popStyleOnFinish;
@@ -3200,7 +3210,7 @@ public:
     virtual bool isInsideSVG() { return _currNode ? _currNode->_insideSVG : false; }
 
     /// constructor
-    ldomDocumentWriter(ldomDocument * document, bool headerOnly=false );
+    ldomDocumentWriter(ldomDocument * document, bool headerOnly=false, ldomNode * fragmentTarget=NULL );
     /// destructor
     virtual ~ldomDocumentWriter();
 };
@@ -3274,6 +3284,7 @@ private:
     bool baseTagMet;
     int styleDetectionState;
     LVHashTable<lString32, lString32> pathSubstitutions;
+    LVHashTable<lString32, lString32> * paths = &pathSubstitutions;
 
     ldomNode * baseElement;
     ldomNode * lastBaseElement;
@@ -3298,9 +3309,10 @@ public:
     lString32 convertId( lString32 id );
     lString32 convertHref( lString32 href );
 
+    void usePaths(LVHashTable<lString32, lString32> & shared) { paths = &shared; }
     void addPathSubstitution( lString32 key, lString32 value )
     {
-        pathSubstitutions.set(key, value);
+        paths->set(key, value);
     }
 
     bool hasMetBaseTag() { return baseTagMet; }

@@ -759,6 +759,7 @@ public:
     bool docToWindowPoint( lvPoint & pt, bool isRectBottom=false, bool fitToPage=false );
 
     /// returns document
+    bool deferEpubSpine = false;
     ldomDocument * getDocument() { return m_doc; }
     /// return document properties
     CRPropRef getDocProps() { return m_doc_props; }
