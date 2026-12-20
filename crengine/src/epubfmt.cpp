@@ -122,6 +122,23 @@ static ldomNode * resolveEpubNavigationTarget(ldomDocument * doc, const lString3
     return doc->getNodeById(doc->getAttrValueIndex(href.substr(1).c_str()));
 }
 
+// Keep a fragment pointer for estimated page numbers and the exact href
+// for navigation. Permit a few early resolutions for sparse anchor lists.
+static ldomNode * resolveEpubTocTarget(ldomDocument * doc, const lString32 & href, lString32 & path)
+{
+#if BUILD_LITE!=1
+    int sep = href.pos("_ ");
+    if (doc->pendingEpubCount && doc->epubSpineReads >= 4 && sep > 0 && href.startsWith("#_doc_fragment_")) {
+        ldomNode * frag = doc->getNodeById(doc->getAttrValueIndex(href.substr(1, sep-1).c_str()));
+        if (frag && !frag->getChildCount()) {
+            path = href;
+            return frag;
+        }
+    }
+#endif
+    return resolveEpubNavigationTarget(doc, href);
+}
+
 void ReadEpubNcxToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc, ldomDocumentFragmentWriter & appender ) {
     if ( !mapRoot || !baseToc)
         return;
@@ -153,13 +170,14 @@ void ReadEpubNcxToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc
         href = DecodeHTMLUrlString(href);
         href = appender.convertHref(href);
         //CRLog::trace("TOC href after convert: %s", LCSTR(href));
+        lString32 tocPath;
         ldomNode * target = NULL;
         if ( href.empty() || href[0]!='#' ) {
             // Let's not ignore entries pointing to a XHTML fragment not found, they may have children
             printf("CRE WARNING: TOC item target fragment not found\n");
         }
         else {
-            target = resolveEpubNavigationTarget(doc, href);
+            target = resolveEpubTocTarget(doc, href, tocPath);
             if ( !target ) {
                 // Let's not ignore entries with an invalid target, they may have children.
                 // Also, if the anchor (ie. #top) is invalid, point to the docfragment itself.
@@ -178,7 +196,7 @@ void ReadEpubNcxToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc
             }
         }
         ldomXPointer ptr(target, 0);
-        LVTocItem * tocItem = baseToc->addChild(title, ptr, lString32::empty_str);
+        LVTocItem * tocItem = baseToc->addChild(title, ptr, tocPath);
         ReadEpubNcxToc( doc, navPoint, tocItem, appender );
     }
 }
@@ -260,10 +278,11 @@ void ReadEpubNavToc( ldomDocument * doc, ldomNode * mapRoot, LVTocItem * baseToc
                 href = DecodeHTMLUrlString(href);
                 href = appender.convertHref(href);
                 if ( !href.empty() && href[0]=='#' ) {
-                    ldomNode * target = resolveEpubNavigationTarget(doc, href);
+                    lString32 tocPath;
+                    ldomNode * target = resolveEpubTocTarget(doc, href, tocPath);
                     if ( target ) {
                         ldomXPointer ptr(target, 0);
-                        tocItem = baseToc->addChild(title, ptr, lString32::empty_str);
+                        tocItem = baseToc->addChild(title, ptr, tocPath);
                         // Report xpointer to upper parent(s) that didn't have
                         // one (no <a>) - but stop before the root node
                         LVTocItem * tmp = baseToc;
@@ -1076,8 +1095,38 @@ void ldomDocument::importEpubFragment(int index)
             return;
         }
     }
+    // Preserve fragment numbering and keep the next chapter reachable.
+    // Never publish this incomplete DOM as a valid cache.
     epubImportFailed = true;
+    if (!frag->getChildCount()) {
+        LVStreamRef fallback = LVCreateMemoryStream();
+        const char msg[] = "<html><body><p>Unable to read this EPUB chapter.</p></body></html>";
+        fallback->Write(msg, sizeof(msg)-1, NULL);
+        fallback->SetPos(0);
+        ldomDocumentWriter writer(this, false, frag);
+        ldomDocumentFragmentWriter appender(&writer, cs32("body"), cs32("DocFragment"), lString32::empty_str);
+        appender.usePaths(epubPaths);
+        appender.setCodeBase(name);
+        LVHTMLParser parser(fallback, &appender, true);
+        parser.Parse();
+        writer.OnStop();
+    }
     CRLog::error("Failed to import deferred EPUB item %s", LCSTR(name));
+}
+
+// Yield between batches in the forked renderer, including during import.
+bool ldomDocument::importEpubBatch()
+{
+    if (!pendingEpubCount)
+        return false;
+    int last = epubBatchIndex + 24;
+    while (epubBatchIndex < last && epubBatchIndex < pendingEpubNodes.length())
+        importEpubFragment(epubBatchIndex++);
+    if (!pendingEpubCount) {
+        pendingEpubNodes.clear();
+        epubPaths.clear();
+    }
+    return pendingEpubCount > 0;
 }
 
 void ldomDocument::finishEpubImport()
@@ -1649,7 +1698,7 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
     int fragmentCount = 0;
     size_t spineItemsNb = spineItems.length();
 #if BUILD_LITE!=1
-    bool defer = m_doc->deferEpubSpine && spineItemsNb >= 500 &&
+    bool defer = m_doc->deferEpubSpine && spineItemsNb >= (m_doc->forceEpubSpine ? 2u : 500u) &&
                  m_doc->getDOMVersionRequested() >= 20240114;
     LVArray<lUInt32> estimates;
     if (defer) {

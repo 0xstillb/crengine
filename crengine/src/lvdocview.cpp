@@ -3527,6 +3527,8 @@ bool LVDocView::goLink(lString32 link, bool savePos) {
 		}
 		return false; // only internal links supported (started with #)
 	}
+	if (m_doc->pendingEpubCount && link.startsWith("#_doc_fragment_"))
+        m_doc->createXPointer(link);
 	link = link.substr(1, link.length() - 1);
 	lUInt32 id = m_doc->getAttrValueIndex(link.c_str());
 	ldomNode * dest = m_doc->getNodeById(id);
@@ -4559,6 +4561,8 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly) {
             // for why we need to pass fb2_elem_table and such.
 #if BUILD_LITE!=1
             m_doc->deferEpubSpine = deferEpubSpine && !metadataOnly;
+            m_doc->forceEpubSpine = forceEpubSpine;
+            m_doc->epubAhead = epubAhead;
 #endif
             bool res = ImportEpubDocument( m_stream, m_doc, m_callback, this, metadataOnly, fb2_elem_table, fb2_attr_table, fb2_ns_table );
 			if ( !res ) {

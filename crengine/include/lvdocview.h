@@ -760,6 +760,8 @@ public:
 
     /// returns document
     bool deferEpubSpine = false;
+    bool forceEpubSpine = false;
+    int epubAhead = 0;
     ldomDocument * getDocument() { return m_doc; }
     /// return document properties
     CRPropRef getDocProps() { return m_doc_props; }

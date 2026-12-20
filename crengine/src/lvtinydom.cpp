@@ -5665,7 +5665,7 @@ bool ldomDocument::initSkeletonRendering()
 
     // Fast rejection for short EPUBs with complete import measurements. On cache
     // loads or other formats the table may be empty, so retain the exact fallback.
-    int min_text = _initial_partial_rendering_min_text;
+    int min_text = forceEpubSpine && pendingEpubCount ? 0 : _initial_partial_rendering_min_text;
     if ( min_text == 500000 && nb_fragments >= 100 )
         min_text = 350000;
     lUInt32 measured = 0;
@@ -5732,8 +5732,12 @@ bool ldomDocument::initSkeletonRendering()
         }
         if ( flat ) {
             _window_body = prose->getDataIndex();
-            _window_start = anchor > 192 ? anchor-96 : 0;
-            _window_end = anchor+128 < n ? anchor+128 : n;
+            // Keep the first 64 paragraphs for page zero. On small readers
+            // spend less time laying out offscreen prose around a bookmark.
+            int before = deferEpubSpine && !epubAhead ? 48 : 96;
+            int after = deferEpubSpine ? 80 + 16*epubAhead : 128;
+            _window_start = anchor > 2*before ? anchor-before : 0;
+            _window_end = anchor+after < n ? anchor+after : n;
         }
         break;
     }
@@ -5792,6 +5796,7 @@ bool ldomDocument::ensureRenderedForRange( int y0, int y1 )
     ldomNode * body = getRootNode()->getChildNode(0);
     int nb = body->getChildCount();
     bool rendered = false;
+    int visibleEnd = -1;
     // (Limit the number of renderings, in case of very small DocFragments)
     for ( int iter=0; iter < 50; iter++ ) {
         // DocFragments are ordered by y: binary search the first one ending after y0
@@ -5809,6 +5814,7 @@ bool ldomDocument::ensureRenderedForRange( int y0, int y1 )
             node->getAbsRect(rc);
             if ( rc.top >= y1 )
                 break;
+            visibleEnd = i;
             if ( _window_body && (lUInt32)node->getDataIndex() == _skeleton_target_fragment ) {
                 ldomNode * prose = getTinyNode(_window_body);
                 lvRect first, last, prefix;
@@ -5827,6 +5833,14 @@ bool ldomDocument::ensureRenderedForRange( int y0, int y1 )
         }
         if ( !done_one )
             break;
+    }
+    // Do not extend the window on repeated repaints. Never prefetch large entries.
+    if (pendingEpubCount && visibleEnd >= 0) {
+        for (int i=visibleEnd+1; i<=visibleEnd+epubAhead && i<pendingEpubNodes.length(); ++i) {
+            ldomNode * next = pendingEpubNodes[i];
+            if (next && _imported_epub_text_lengths.get(next->getDataIndex()) <= 21846)
+                importEpubFragment(i);
+        }
     }
     return rendered;
 }
@@ -23366,6 +23380,14 @@ lString32 tinyNodeCollection::getStatistics()
 /// returns position pointer
 ldomXPointer LVTocItem::getXPointer()
 {
+#if BUILD_LITE!=1
+    if (_doc && !_doc->pendingEpubCount && _path.startsWith("#_doc_fragment_")) {
+        ldomXPointer exact = _doc->createXPointer(_path);
+        if (!exact.isNull())
+            _position = ldomXPointer(exact.getNode(), 0);
+        _path.clear();
+    }
+#endif
     if ( _position.isNull() && !_path.empty() ) {
         _position = _doc->createXPointer( _path );
         if ( _position.isNull() ) {
@@ -23381,6 +23403,10 @@ ldomXPointer LVTocItem::getXPointer()
 /// returns position path
 lString32 LVTocItem::getPath()
 {
+#if BUILD_LITE!=1
+    if (_doc && !_doc->pendingEpubCount && _path.startsWith("#_doc_fragment_"))
+        getXPointer(); // persist a normal stable path in the full cache
+#endif
     if ( _path.empty() && !_position.isNull())
         _path = _position.toString();
     return _path;

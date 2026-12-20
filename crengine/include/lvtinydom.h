@@ -3011,12 +3011,16 @@ public:
 
     // Experimental. Each slot corresponds to one stable DocFragment.
     bool deferEpubSpine = false;
+    bool forceEpubSpine = false;
+    int epubAhead = 0;
     int epubSpineReads = 0;
     int pendingEpubCount = 0;
     bool epubImportFailed = false;
     LVArray<ldomNode *> pendingEpubNodes;
     LVHashTable<lString32, lString32> epubPaths{16};
     void importEpubFragment(int index);
+    int epubBatchIndex = 0;
+    bool importEpubBatch();
     void finishEpubImport();
     void clearImportedEpubTextLengths() { _imported_epub_text_lengths.clear(); }
     void recordImportedEpubTextLength(lUInt32 fragment, lUInt32 length) {
