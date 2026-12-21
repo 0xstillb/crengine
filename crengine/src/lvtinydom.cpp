@@ -5735,7 +5735,9 @@ bool ldomDocument::initSkeletonRendering()
             // Keep the first 64 paragraphs for page zero. On small readers
             // spend less time laying out offscreen prose around a bookmark.
             int before = deferEpubSpine && !epubAhead ? 48 : 96;
-            int after = deferEpubSpine ? 80 + 16*epubAhead : 128;
+            // Keep enough forward runway for consecutive page turns even
+            // with lookahead disabled. Crossing the edge lays out the whole file.
+            int after = deferEpubSpine ? 128 + 16*epubAhead : 128;
             _window_start = anchor > 2*before ? anchor-before : 0;
             _window_end = anchor+after < n ? anchor+after : n;
         }
